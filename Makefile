@@ -1,0 +1,25 @@
+.PHONY: dev-api dev-web test test-api test-web build docker
+
+dev-api:          ## run the Go API on :8080 (demo data)
+	cd backend && go run ./cmd/server
+
+dev-api-live:     ## run the Go API with real STRIX TLEs from CelesTrak
+	cd backend && TLE_SOURCE=celestrak go run ./cmd/server
+
+dev-web:          ## run the Vite dev server on :5173 (proxies /api to :8080)
+	cd frontend && npm run dev
+
+test: test-api test-web
+
+test-api:
+	cd backend && go vet ./... && go test -race ./...
+
+test-web:
+	cd frontend && npm run typecheck && npm test
+
+build:
+	cd frontend && npm run build
+	cd backend && go build -o bin/server ./cmd/server
+
+docker:
+	docker build -t stallite-practice .

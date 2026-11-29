@@ -1,0 +1,192 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+
+import { api } from "./api/client";
+import type { GroundTrack } from "./api/types";
+import { GroundTrackMap, type TrackSegments } from "./components/GroundTrackMap";
+import { SatelliteList } from "./components/SatelliteList";
+import { PassTimeline } from "./components/PassTimeline";
+import { PassTable } from "./components/PassTable";
+import { AltitudeChart } from "./components/AltitudeChart";
+import { useNow, usePolling } from "./hooks/usePolling";
+import { satelliteColor, type RGB } from "./lib/colors";
+import { splitAntimeridian, type LonLat } from "./lib/geo";
+import { utcDateTime, utcTime } from "./lib/format";
+
+const POSITION_POLL_MS = 5_000;
+const PLAN_POLL_MS = 60_000;
+const TRACK_PAST_MIN = 45;
+const TRACK_FUTURE_MIN = 150;
+const PLAN_PAST_H = 1;
+const PLAN_HOURS = 13;
+
+export default function App() {
+  const now = useNow(1000);
+  const [selectedId, setSelectedId] = useState<number>();
+
+  const fleet = usePolling((signal) => api.satellites(signal), POSITION_POLL_MS);
+  const stations = usePolling((signal) => api.groundStations(signal), 10 * PLAN_POLL_MS);
+  const passes = usePolling(
+    (signal) => api.passes({ start: new Date(Date.now() - PLAN_PAST_H * 3600_000), durationHours: PLAN_HOURS }, signal),
+    PLAN_POLL_MS,
+  );
+
+  const satellites = useMemo(() => fleet.data ?? [], [fleet.data]);
+  const idsKey = satellites.map((s) => s.noradId).join(",");
+
+  // Ground tracks for the whole fleet, refreshed once a minute.
+  const tracks = usePolling(
+    (signal) =>
+      Promise.all(
+        satellites.map((s) =>
+          api.groundTrack(
+            s.noradId,
+            { start: new Date(Date.now() - TRACK_PAST_MIN * 60_000), durationMin: TRACK_PAST_MIN + TRACK_FUTURE_MIN, stepSec: 30 },
+            signal,
+          ),
+        ),
+      ),
+    PLAN_POLL_MS,
+    [idsKey],
+  );
+
+  // Select the first satellite once data arrives.
+  useEffect(() => {
+    if (selectedId === undefined && satellites.length > 0) setSelectedId(satellites[0]!.noradId);
+  }, [satellites, selectedId]);
+
+  const colorById = useMemo(() => new Map<number, RGB>(satellites.map((s, i) => [s.noradId, satelliteColor(i)])), [satellites]);
+  const colorOf = useCallback((id: number) => colorById.get(id) ?? satelliteColor(0), [colorById]);
+  const mapSats = useMemo(() => satellites.map((sat) => ({ sat, color: colorOf(sat.noradId) })), [satellites, colorOf]);
+
+  // Split tracks into past and future parts. Recomputed once a minute.
+  const minute = Math.floor(now.getTime() / 60_000);
+  const segments = useMemo(() => {
+    const cut = minute * 60_000;
+    const out = new Map<number, TrackSegments>();
+    for (const t of tracks.data ?? []) out.set(t.noradId, splitTrack(t, cut));
+    return out;
+  }, [tracks.data, minute]);
+
+  const selected = satellites.find((s) => s.noradId === selectedId);
+  const selectedTrack = tracks.data?.find((t) => t.noradId === selectedId);
+  const planStart = passes.data ? new Date(passes.data.start) : new Date(now.getTime() - PLAN_PAST_H * 3600_000);
+  const planEnd = passes.data ? new Date(passes.data.end) : new Date(planStart.getTime() + PLAN_HOURS * 3600_000);
+  const selectedPasses = (passes.data?.passes ?? []).filter((p) => selectedId === undefined || p.satelliteId === selectedId);
+
+  const error = fleet.error ?? passes.error ?? tracks.error ?? stations.error;
+
+  return (
+    <div className="app">
+      <header className="topbar">
+        <div className="brand">
+          <span className="logo" aria-hidden>◎</span>
+          <div>
+            <h1>Mission Planning Console</h1>
+            <p>SAR constellation · demo data</p>
+          </div>
+        </div>
+        <div className="topbar-right">
+          <span className={`status ${error ? "bad" : fleet.data ? "ok" : ""}`} role="status">
+            {error ? `API error: ${error.message}` : fleet.updatedAt ? `Live · updated ${utcTime(fleet.updatedAt)}Z` : "Connecting…"}
+          </span>
+          <span className="clock" aria-label="UTC time">
+            {utcTime(now)} <small>UTC</small>
+          </span>
+        </div>
+      </header>
+
+      <aside className="sidebar">
+        <h2>Fleet ({satellites.length})</h2>
+        {fleet.loading && !fleet.data && <p className="empty">Loading satellites…</p>}
+        <SatelliteList
+          satellites={mapSats}
+          passes={passes.data?.passes ?? []}
+          selectedId={selectedId}
+          onSelect={setSelectedId}
+          now={now}
+        />
+        {selected && (
+          <section className="details" aria-label="Selected satellite details">
+            <h2>{selected.name}</h2>
+            <dl>
+              <dt>Inclination</dt>
+              <dd>{selected.inclinationDeg.toFixed(2)}°</dd>
+              <dt>Period</dt>
+              <dd>{selected.periodMinutes.toFixed(1)} min</dd>
+              <dt>Speed</dt>
+              <dd>{selected.position.speedKmS?.toFixed(2)} km/s</dd>
+              <dt>TLE epoch</dt>
+              <dd>{utcDateTime(selected.epoch)}</dd>
+            </dl>
+            <pre className="tle" aria-label="Two-line element set">
+              {selected.tle.line1}
+              {"\n"}
+              {selected.tle.line2}
+            </pre>
+          </section>
+        )}
+      </aside>
+
+      <main className="main">
+        <GroundTrackMap
+          satellites={mapSats}
+          tracks={segments}
+          stations={stations.data ?? []}
+          selectedId={selectedId}
+          onSelect={setSelectedId}
+          now={now}
+        />
+
+        <section className="panel timeline-panel">
+          <div className="panel-head">
+            <h2>Contact plan</h2>
+            <span className="hint">
+              {utcDateTime(planStart)} – {utcDateTime(planEnd)} · click a bar to select
+            </span>
+          </div>
+          <PassTimeline
+            stations={stations.data ?? []}
+            passes={passes.data?.passes ?? []}
+            colorOf={colorOf}
+            start={planStart}
+            end={planEnd}
+            now={now}
+            selectedId={selectedId}
+            onSelect={setSelectedId}
+          />
+        </section>
+
+        <div className="panel-row">
+          <section className="panel">
+            <div className="panel-head">
+              <h2>Upcoming contacts{selected ? ` · ${selected.name}` : ""}</h2>
+            </div>
+            <PassTable passes={selectedPasses} colorOf={colorOf} now={now} />
+          </section>
+          <section className="panel">
+            <div className="panel-head">
+              <h2>Altitude profile{selected ? ` · ${selected.name}` : ""}</h2>
+            </div>
+            <AltitudeChart points={selectedTrack?.points ?? []} color={colorOf(selectedId ?? 0)} now={now} />
+          </section>
+        </div>
+      </main>
+    </div>
+  );
+}
+
+/** Splits a track into antimeridian-safe past and future segments around `cutMs`. */
+export function splitTrack(track: GroundTrack, cutMs: number): TrackSegments {
+  const past: LonLat[] = [];
+  const future: LonLat[] = [];
+  for (const p of track.points) {
+    const pt: LonLat = [p.lon, p.lat];
+    if (new Date(p.time).getTime() <= cutMs) past.push(pt);
+    else {
+      // Start the future line at the last past point so there is no gap.
+      if (future.length === 0 && past.length > 0) future.push(past[past.length - 1]!);
+      future.push(pt);
+    }
+  }
+  return { past: splitAntimeridian(past), future: splitAntimeridian(future) };
+}
