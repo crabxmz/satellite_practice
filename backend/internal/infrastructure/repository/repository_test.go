@@ -130,3 +130,14 @@ func TestStations(t *testing.T) {
 		t.Errorf("err = %v", err)
 	}
 }
+
+func TestNewDemoAtMovesEpoch(t *testing.T) {
+	r := NewDemoAt(time.Date(2027, 3, 5, 17, 30, 0, 0, time.UTC))
+	sats, _ := r.List(context.Background())
+	want := time.Date(2027, 3, 5, 0, 0, 0, 0, time.UTC)
+	for _, s := range sats {
+		if !s.Epoch.Equal(want) {
+			t.Errorf("%s epoch %v, want %v", s.Name, s.Epoch, want)
+		}
+	}
+}

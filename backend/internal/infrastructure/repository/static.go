@@ -6,6 +6,8 @@ import (
 	"context"
 	_ "embed"
 	"fmt"
+	"strings"
+	"time"
 
 	"github.com/crabxmz/stallite_practice/backend/internal/domain"
 	"github.com/crabxmz/stallite_practice/backend/internal/usecase"
@@ -46,11 +48,36 @@ func NewStatic(tleText string) (*Static, error) {
 	return r, nil
 }
 
-// NewDemo returns the embedded demo constellation.
+// NewDemo returns the embedded demo constellation with its original epoch,
+// so tests are deterministic.
 func NewDemo() *Static {
 	r, err := NewStatic(demoTLEs)
 	if err != nil {
 		panic("embedded demo TLEs are invalid: " + err.Error())
+	}
+	return r
+}
+
+// NewDemoAt returns the demo constellation re-epoched to the start of the
+// UTC day of t. The elements are synthetic, so moving their epoch keeps the
+// demo "fresh" instead of slowly turning every prediction stale. Never do
+// this with real TLEs.
+func NewDemoAt(t time.Time) *Static {
+	day := t.UTC().Truncate(24 * time.Hour)
+	doy := float64(day.YearDay())
+	var b strings.Builder
+	for _, line := range strings.Split(demoTLEs, "\n") {
+		if strings.HasPrefix(line, "1 ") && len(line) == 69 {
+			epoch := fmt.Sprintf("%02d%012.8f", day.Year()%100, doy)
+			line = line[:18] + epoch + line[32:68]
+			line += string(rune('0' + domain.TLEChecksum(line+"0")))
+		}
+		b.WriteString(line)
+		b.WriteByte('\n')
+	}
+	r, err := NewStatic(b.String())
+	if err != nil {
+		panic("re-epoched demo TLEs are invalid: " + err.Error())
 	}
 	return r
 }

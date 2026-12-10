@@ -7,6 +7,7 @@
 //	CELESTRAK_URL  CelesTrak query URL                  (default STRIX name query)
 //	CORS_ORIGIN    allowed browser origin for dev       (default http://localhost:5173)
 //	STATIC_DIR     serve a built frontend from here     (default: disabled)
+//	SEED_PLAN      create a demo draft plan at startup  (default true)
 package main
 
 import (
@@ -19,6 +20,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/crabxmz/stallite_practice/backend/internal/domain"
+	"github.com/crabxmz/stallite_practice/backend/internal/infrastructure/controlsystem"
 	"github.com/crabxmz/stallite_practice/backend/internal/infrastructure/propagator"
 	"github.com/crabxmz/stallite_practice/backend/internal/infrastructure/repository"
 	"github.com/crabxmz/stallite_practice/backend/internal/interface/httpapi"
@@ -38,16 +41,23 @@ func run(log *slog.Logger) error {
 	defer stop()
 
 	// Composition root: the only place that knows about concrete adapters.
-	var sats usecase.SatelliteRepository = repository.NewDemo()
+	var sats usecase.SatelliteRepository = repository.NewDemoAt(time.Now())
 	if env("TLE_SOURCE", "demo") == "celestrak" {
-		sats = repository.NewCelesTrak(os.Getenv("CELESTRAK_URL"), 6*time.Hour, repository.NewDemo(), log)
+		sats = repository.NewCelesTrak(os.Getenv("CELESTRAK_URL"), 6*time.Hour, repository.NewDemoAt(time.Now()), log)
 		log.Info("using CelesTrak TLE source")
 	}
 	svc := usecase.NewService(sats, repository.NewDemoStations(), propagator.SGP4{})
+	planner := usecase.NewPlanner(svc, repository.NewDemoTargets(), repository.NewPlans(),
+		controlsystem.NewSimulated(time.Now), domain.DefaultLimits())
+	if env("SEED_PLAN", "true") == "true" {
+		if err := seedDemoPlan(ctx, planner); err != nil {
+			log.Warn("could not seed demo plan", "err", err)
+		}
+	}
 
 	srv := &http.Server{
 		Addr: env("ADDR", ":8080"),
-		Handler: httpapi.NewRouter(svc, log, httpapi.Config{
+		Handler: httpapi.NewRouter(svc, planner, log, httpapi.Config{
 			AllowedOrigin: env("CORS_ORIGIN", "http://localhost:5173"),
 			StaticDir:     os.Getenv("STATIC_DIR"),
 		}),

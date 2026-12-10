@@ -11,6 +11,8 @@ import { useNow, usePolling } from "./hooks/usePolling";
 import { satelliteColor, type RGB } from "./lib/colors";
 import { splitAntimeridian, type LonLat } from "./lib/geo";
 import { utcDateTime, utcTime } from "./lib/format";
+import { PlanWorkspace } from "./planning/PlanWorkspace";
+import { useOperator } from "./hooks/useOperator";
 
 const POSITION_POLL_MS = 5_000;
 const PLAN_POLL_MS = 60_000;
@@ -22,6 +24,8 @@ const PLAN_HOURS = 13;
 export default function App() {
   const now = useNow(1000);
   const [selectedId, setSelectedId] = useState<number>();
+  const [tab, setTab] = useState<"monitor" | "plan">("monitor");
+  const [operator, setOperator] = useOperator();
 
   const fleet = usePolling((signal) => api.satellites(signal), POSITION_POLL_MS);
   const stations = usePolling((signal) => api.groundStations(signal), 10 * PLAN_POLL_MS);
@@ -84,8 +88,31 @@ export default function App() {
             <h1>Mission Planning Console</h1>
             <p>SAR constellation · demo data</p>
           </div>
+          <nav className="nav-tabs" aria-label="Views">
+            <button type="button" aria-current={tab === "monitor" ? "page" : undefined} onClick={() => setTab("monitor")}>
+              Monitor
+            </button>
+            <button type="button" aria-current={tab === "plan" ? "page" : undefined} onClick={() => setTab("plan")}>
+              Planning
+            </button>
+          </nav>
         </div>
         <div className="topbar-right">
+          <label className="operator">
+            Operator
+            <input
+              value={operator}
+              onChange={(e) => setOperator(e.target.value.trim())}
+              list="operators"
+              size={8}
+              aria-label="Operator name"
+            />
+            <datalist id="operators">
+              <option value="alice" />
+              <option value="bob" />
+              <option value="carol" />
+            </datalist>
+          </label>
           <span className={`status ${error ? "bad" : fleet.data ? "ok" : ""}`} role="status">
             {error ? `API error: ${error.message}` : fleet.updatedAt ? `Live · updated ${utcTime(fleet.updatedAt)}Z` : "Connecting…"}
           </span>
@@ -95,6 +122,10 @@ export default function App() {
         </div>
       </header>
 
+      {tab === "plan" ? (
+        <PlanWorkspace operator={operator} now={now} />
+      ) : (
+      <>
       <aside className="sidebar">
         <h2>Fleet ({satellites.length})</h2>
         {fleet.loading && !fleet.data && <p className="empty">Loading satellites…</p>}
@@ -171,6 +202,8 @@ export default function App() {
           </section>
         </div>
       </main>
+      </>
+      )}
     </div>
   );
 }

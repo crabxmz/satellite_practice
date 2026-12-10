@@ -1,10 +1,24 @@
 import type { ApiErrorBody, GroundStation, GroundTrack, PassesResponse, Satellite } from "./types";
+import type {
+  Change,
+  CommandSequence,
+  Issue,
+  Limits,
+  NewActivity,
+  Opportunity,
+  PlanSummary,
+  PlanView,
+  Proposal,
+  Target,
+} from "./planTypes";
 
 export class ApiError extends Error {
   constructor(
     readonly status: number,
     readonly code: string,
     message: string,
+    /** Validation issues that blocked an approval (422 approval_blocked). */
+    readonly issues: Issue[] = [],
   ) {
     super(message);
     this.name = "ApiError";
@@ -22,10 +36,22 @@ export function buildUrl(path: string, query: Query = {}): string {
   return `/api/v1${path}${qs ? `?${qs}` : ""}`;
 }
 
-async function getJSON<T>(path: string, query?: Query, signal?: AbortSignal): Promise<T> {
+async function request<T>(
+  method: string,
+  path: string,
+  opts: { query?: Query; body?: unknown; operator?: string; signal?: AbortSignal } = {},
+): Promise<T> {
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (opts.body !== undefined) headers["Content-Type"] = "application/json";
+  if (opts.operator) headers["X-Operator"] = opts.operator;
   let res: Response;
   try {
-    res = await fetch(buildUrl(path, query), { signal, headers: { Accept: "application/json" } });
+    res = await fetch(buildUrl(path, opts.query), {
+      method,
+      signal: opts.signal,
+      headers,
+      body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+    });
   } catch (err) {
     if ((err as Error).name === "AbortError") throw err;
     throw new ApiError(0, "network", "Cannot reach the API server");
@@ -33,17 +59,23 @@ async function getJSON<T>(path: string, query?: Query, signal?: AbortSignal): Pr
   if (!res.ok) {
     let code = "http_error";
     let message = `${res.status} ${res.statusText}`;
+    let issues: Issue[] = [];
     try {
-      const body = (await res.json()) as ApiErrorBody;
+      const body = (await res.json()) as ApiErrorBody & { issues?: Issue[] };
       code = body.error.code;
       message = body.error.message;
+      issues = body.issues ?? [];
     } catch {
       // The body was not our JSON error shape; keep the HTTP status text.
     }
-    throw new ApiError(res.status, code, message);
+    throw new ApiError(res.status, code, message, issues);
   }
   return (await res.json()) as T;
 }
+
+const getJSON = <T,>(path: string, query?: Query, signal?: AbortSignal) => request<T>("GET", path, { query, signal });
+
+const iso = (d: Date) => d.toISOString().replace(/\.\d{3}Z$/, "Z");
 
 export const api = {
   satellites: (signal?: AbortSignal) => getJSON<Satellite[]>("/satellites", undefined, signal),
@@ -68,4 +100,32 @@ export const api = {
       },
       signal,
     ),
+
+  // --- planning ---
+  targets: (signal?: AbortSignal) => getJSON<Target[]>("/targets", undefined, signal),
+  limits: (signal?: AbortSignal) => getJSON<Limits>("/limits", undefined, signal),
+  opportunities: (target: string, start: Date, durationHours: number, signal?: AbortSignal) =>
+    getJSON<Opportunity[]>("/opportunities", { target, start: iso(start), duration: `${durationHours}h` }, signal),
+  plans: (signal?: AbortSignal) => getJSON<PlanSummary[]>("/plans", undefined, signal),
+  plan: (id: string, signal?: AbortSignal) => getJSON<PlanView>(`/plans/${id}`, undefined, signal),
+  createPlan: (operator: string, body: { name: string; start: Date; durationHours: number }) =>
+    request<PlanView>("POST", "/plans", { operator, body: { ...body, start: iso(body.start) } }),
+  addActivities: (operator: string, planId: string, version: number, activities: NewActivity[]) =>
+    request<PlanView>("POST", `/plans/${planId}/activities`, { operator, body: { version, activities } }),
+  moveActivity: (operator: string, planId: string, version: number, activityId: string, start: Date, end: Date) =>
+    request<PlanView>("PATCH", `/plans/${planId}/activities/${activityId}`, {
+      operator,
+      body: { version, start: iso(start), end: iso(end) },
+    }),
+  deleteActivity: (operator: string, planId: string, version: number, activityId: string) =>
+    request<PlanView>("DELETE", `/plans/${planId}/activities/${activityId}`, { operator, query: { version } }),
+  proposeDownlinks: (operator: string, planId: string) =>
+    request<Proposal[]>("POST", `/plans/${planId}/proposals/downlinks`, { operator }),
+  approve: (operator: string, planId: string, version: number) =>
+    request<PlanView>("POST", `/plans/${planId}/approve`, { operator, body: { version } }),
+  register: (operator: string, planId: string, version: number) =>
+    request<PlanView>("POST", `/plans/${planId}/register`, { operator, body: { version } }),
+  revise: (operator: string, planId: string) => request<PlanView>("POST", `/plans/${planId}/revisions`, { operator }),
+  diff: (planId: string, signal?: AbortSignal) => getJSON<{ parentId?: string; changes: Change[] }>(`/plans/${planId}/diff`, undefined, signal),
+  commands: (planId: string, signal?: AbortSignal) => getJSON<CommandSequence>(`/plans/${planId}/commands`, undefined, signal),
 };

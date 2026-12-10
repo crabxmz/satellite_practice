@@ -23,8 +23,9 @@ type Config struct {
 	Now            func() time.Time
 }
 
-// NewRouter builds the HTTP handler with all routes and middleware.
-func NewRouter(svc Tracker, log *slog.Logger, cfg Config) http.Handler {
+// NewRouter builds the HTTP handler with all routes and middleware. The
+// planning routes are registered only when planner is non-nil.
+func NewRouter(svc Tracker, planner PlanningService, log *slog.Logger, cfg Config) http.Handler {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
@@ -40,6 +41,24 @@ func NewRouter(svc Tracker, log *slog.Logger, cfg Config) http.Handler {
 	api.HandleFunc("GET /api/v1/satellites/{id}/groundtrack", h.groundTrack)
 	api.HandleFunc("GET /api/v1/groundstations", h.listStations)
 	api.HandleFunc("GET /api/v1/passes", h.passes)
+	if planner != nil {
+		p := &planHandlers{handlers: h, svc: planner}
+		api.HandleFunc("GET /api/v1/targets", p.targets)
+		api.HandleFunc("GET /api/v1/limits", p.limits)
+		api.HandleFunc("GET /api/v1/opportunities", p.opportunities)
+		api.HandleFunc("GET /api/v1/plans", p.list)
+		api.HandleFunc("POST /api/v1/plans", p.create)
+		api.HandleFunc("GET /api/v1/plans/{id}", p.get)
+		api.HandleFunc("POST /api/v1/plans/{id}/activities", p.addActivities)
+		api.HandleFunc("PATCH /api/v1/plans/{id}/activities/{aid}", p.moveActivity)
+		api.HandleFunc("DELETE /api/v1/plans/{id}/activities/{aid}", p.deleteActivity)
+		api.HandleFunc("POST /api/v1/plans/{id}/proposals/downlinks", p.proposeDownlinks)
+		api.HandleFunc("POST /api/v1/plans/{id}/approve", p.approve)
+		api.HandleFunc("POST /api/v1/plans/{id}/register", p.register)
+		api.HandleFunc("POST /api/v1/plans/{id}/revisions", p.revise)
+		api.HandleFunc("GET /api/v1/plans/{id}/diff", p.diff)
+		api.HandleFunc("GET /api/v1/plans/{id}/commands", p.commands)
+	}
 	api.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "no such endpoint")
 	})
@@ -69,8 +88,8 @@ func cors(origin string, next http.Handler) http.Handler {
 		w.Header().Set("Access-Control-Allow-Origin", origin)
 		w.Header().Set("Vary", "Origin")
 		if r.Method == http.MethodOptions {
-			w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Operator")
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}

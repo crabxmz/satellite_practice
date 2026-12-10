@@ -1,0 +1,388 @@
+package domain
+
+import (
+	"fmt"
+	"math"
+	"slices"
+	"time"
+)
+
+// Severity of a validation issue. Errors block approval. Warnings must be
+// seen by the approver but do not block.
+type Severity string
+
+const (
+	SeverityError   Severity = "error"
+	SeverityWarning Severity = "warning"
+)
+
+// Issue is one constraint violation, linked to the activities that cause it
+// so the UI can highlight them.
+type Issue struct {
+	Severity    Severity
+	Code        string
+	Message     string
+	ActivityIDs []string
+}
+
+// SpacecraftLimits are the resource and geometry limits plans must respect.
+// The values are illustrative for a ~100 kg-class SAR smallsat.
+type SpacecraftLimits struct {
+	StorageCapacityMB     float64
+	ImagingDataRateMBps   map[ImagingMode]float64
+	DownlinkRateMBps      float64
+	MaxImagingSecPerOrbit float64 // power/thermal duty-cycle limit
+	MinIncidenceDeg       float64
+	MaxIncidenceDeg       float64
+	SlewMargin            time.Duration // minimum gap between activities
+	MinImaging            time.Duration
+	MaxImaging            time.Duration
+	MinDownlink           time.Duration
+	CommandLeadTime       time.Duration // commands must be uplinked this long before execution
+	MaxTLEAge             time.Duration // older elements make geometry checks unreliable
+}
+
+// DefaultLimits returns the demo spacecraft's limits.
+func DefaultLimits() SpacecraftLimits {
+	return SpacecraftLimits{
+		StorageCapacityMB:     64_000,
+		ImagingDataRateMBps:   map[ImagingMode]float64{ModeStripmap: 200, ModeSpotlight: 300},
+		DownlinkRateMBps:      100, // ~800 Mbit/s X-band
+		MaxImagingSecPerOrbit: 120,
+		MinIncidenceDeg:       15,
+		MaxIncidenceDeg:       45,
+		SlewMargin:            60 * time.Second,
+		MinImaging:            10 * time.Second,
+		MaxImaging:            60 * time.Second,
+		MinDownlink:           60 * time.Second,
+		CommandLeadTime:       10 * time.Minute,
+		MaxTLEAge:             72 * time.Hour,
+	}
+}
+
+// IncidenceRange is the range of radar incidence angles over an imaging
+// activity. Visible is false if the target dropped below the horizon.
+type IncidenceRange struct {
+	MinDeg, MaxDeg float64
+	Visible        bool
+}
+
+// ValidationInput is everything the rules need. The use case computes the
+// orbit-dependent parts (contacts, incidence) so the rules stay pure and
+// easy to test.
+type ValidationInput struct {
+	Plan       Plan
+	Now        time.Time
+	Limits     SpacecraftLimits
+	Satellites map[int]Satellite
+	Stations   map[string]GroundStation
+	Targets    map[string]Target
+	Contacts   []Pass
+	Incidence  map[string]IncidenceRange // by imaging activity ID
+}
+
+// StoragePoint is the onboard storage use at a moment.
+type StoragePoint struct {
+	Time   time.Time
+	UsedMB float64
+}
+
+// StorageProfile is one satellite's simulated storage over the plan.
+type StorageProfile struct {
+	SatelliteID int
+	CapacityMB  float64
+	Points      []StoragePoint
+}
+
+// ValidationReport is the result of checking a plan.
+type ValidationReport struct {
+	Issues  []Issue
+	Storage []StorageProfile
+}
+
+// Count returns how many issues have the given severity.
+func (r ValidationReport) Count(s Severity) int {
+	n := 0
+	for _, i := range r.Issues {
+		if i.Severity == s {
+			n++
+		}
+	}
+	return n
+}
+
+// Validate runs every rule and returns the issues sorted with errors first.
+func Validate(in ValidationInput) ValidationReport {
+	v := &validator{in: in}
+	acts := slices.Clone(in.Plan.Activities)
+	slices.SortFunc(acts, func(a, b Activity) int { return a.Start.Compare(b.Start) })
+
+	for _, a := range acts {
+		v.checkShape(a)
+	}
+	v.checkOrbitDataAge(acts)
+	v.checkOverlaps(acts)
+	v.checkAntennaConflicts(acts)
+	v.checkDutyCycle(acts)
+	storage := v.simulateStorage(acts)
+
+	slices.SortStableFunc(v.issues, func(a, b Issue) int {
+		if a.Severity != b.Severity {
+			if a.Severity == SeverityError {
+				return -1
+			}
+			return 1
+		}
+		return 0
+	})
+	return ValidationReport{Issues: v.issues, Storage: storage}
+}
+
+type validator struct {
+	in     ValidationInput
+	issues []Issue
+}
+
+func (v *validator) add(sev Severity, code string, ids []string, format string, args ...any) {
+	v.issues = append(v.issues, Issue{Severity: sev, Code: code, Message: fmt.Sprintf(format, args...), ActivityIDs: ids})
+}
+
+// checkShape validates a single activity on its own.
+func (v *validator) checkShape(a Activity) {
+	ids := []string{a.ID}
+	lim := v.in.Limits
+	sat, ok := v.in.Satellites[a.SatelliteID]
+	if !ok {
+		v.add(SeverityError, "unknown_satellite", ids, "satellite %d is not in the fleet", a.SatelliteID)
+		return
+	}
+	if !a.End.After(a.Start) {
+		v.add(SeverityError, "bad_time_range", ids, "%s on %s ends before it starts", a.Type, sat.Name)
+		return
+	}
+	if a.Start.Before(v.in.Plan.Start) || a.End.After(v.in.Plan.End) {
+		v.add(SeverityError, "outside_plan_window", ids, "%s on %s is outside the plan window", a.Type, sat.Name)
+	}
+	if a.Start.Before(v.in.Now.Add(lim.CommandLeadTime)) {
+		v.add(SeverityError, "too_late_to_command", ids,
+			"%s on %s starts at %s, less than %s from now; commands cannot be uplinked in time",
+			a.Type, sat.Name, a.Start.Format("15:04:05Z"), lim.CommandLeadTime)
+	}
+
+	switch a.Type {
+	case ActivityImaging:
+		t, ok := v.in.Targets[a.TargetID]
+		if !ok {
+			v.add(SeverityError, "unknown_target", ids, "imaging references unknown order %q", a.TargetID)
+			return
+		}
+		if d := a.Duration(); d < lim.MinImaging || d > lim.MaxImaging {
+			v.add(SeverityError, "imaging_duration", ids, "imaging of %s lasts %s; allowed %s–%s", t.Name, d, lim.MinImaging, lim.MaxImaging)
+		}
+		inc, ok := v.in.Incidence[a.ID]
+		switch {
+		case !ok || !inc.Visible:
+			v.add(SeverityError, "target_not_visible", ids, "%s cannot see %s during the whole acquisition", sat.Name, t.Name)
+		case inc.MinDeg < lim.MinIncidenceDeg || inc.MaxDeg > lim.MaxIncidenceDeg:
+			v.add(SeverityError, "incidence_out_of_range", ids,
+				"incidence angle on %s varies %.1f°–%.1f°; SAR needs %.0f°–%.0f°",
+				t.Name, inc.MinDeg, inc.MaxDeg, lim.MinIncidenceDeg, lim.MaxIncidenceDeg)
+		}
+	case ActivityDownlink:
+		st, ok := v.in.Stations[a.StationID]
+		if !ok {
+			v.add(SeverityError, "unknown_station", ids, "downlink references unknown station %q", a.StationID)
+			return
+		}
+		if a.Duration() < lim.MinDownlink {
+			v.add(SeverityWarning, "short_downlink", ids, "downlink to %s is only %s; link setup overhead dominates", st.Name, a.Duration())
+		}
+		if !v.insideContact(a) {
+			v.add(SeverityError, "no_contact", ids, "%s is not visible from %s for the whole downlink %s–%s",
+				sat.Name, st.Name, a.Start.Format("15:04:05Z"), a.End.Format("15:04:05Z"))
+		}
+	default:
+		v.add(SeverityError, "unknown_type", ids, "unknown activity type %q", a.Type)
+	}
+}
+
+func (v *validator) insideContact(a Activity) bool {
+	for _, c := range v.in.Contacts {
+		if c.SatelliteID == a.SatelliteID && c.StationID == a.StationID &&
+			!a.Start.Before(c.AOS) && !a.End.After(c.LOS) {
+			return true
+		}
+	}
+	return false
+}
+
+// checkOrbitDataAge warns when a satellite's elements are old. Contact
+// windows and incidence angles then drift by seconds to minutes, which can
+// put an approved plan outside its real geometry.
+func (v *validator) checkOrbitDataAge(acts []Activity) {
+	bySat := map[int][]string{}
+	for _, a := range acts {
+		bySat[a.SatelliteID] = append(bySat[a.SatelliteID], a.ID)
+	}
+	ids := make([]int, 0, len(bySat))
+	for id := range bySat {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		sat, ok := v.in.Satellites[id]
+		if !ok || v.in.Limits.MaxTLEAge == 0 {
+			continue
+		}
+		if age := v.in.Now.Sub(sat.Epoch); age > v.in.Limits.MaxTLEAge {
+			v.add(SeverityWarning, "stale_orbit_data", bySat[id],
+				"%s orbit elements are %.1f days old; refresh them before approving", sat.Name, age.Hours()/24)
+		}
+	}
+}
+
+// checkOverlaps: a satellite does one thing at a time and needs time to
+// slew between activities.
+func (v *validator) checkOverlaps(acts []Activity) {
+	for i := range acts {
+		for j := i + 1; j < len(acts); j++ {
+			a, b := acts[i], acts[j]
+			if a.SatelliteID != b.SatelliteID {
+				continue
+			}
+			if b.Start.After(a.End.Add(v.in.Limits.SlewMargin)) {
+				break // sorted by start: nothing later can overlap a
+			}
+			if a.Overlaps(b, v.in.Limits.SlewMargin) {
+				name := v.in.Satellites[a.SatelliteID].Name
+				if a.Overlaps(b, 0) {
+					v.add(SeverityError, "activity_overlap", []string{a.ID, b.ID}, "%s has overlapping %s and %s activities", name, a.Type, b.Type)
+				} else {
+					v.add(SeverityError, "insufficient_slew_time", []string{a.ID, b.ID},
+						"%s needs at least %s between %s and %s to re-point", name, v.in.Limits.SlewMargin, a.Type, b.Type)
+				}
+			}
+		}
+	}
+}
+
+// checkAntennaConflicts: one antenna can track one satellite at a time.
+func (v *validator) checkAntennaConflicts(acts []Activity) {
+	for i := range acts {
+		for j := i + 1; j < len(acts); j++ {
+			a, b := acts[i], acts[j]
+			if a.Type != ActivityDownlink || b.Type != ActivityDownlink || a.StationID != b.StationID || a.SatelliteID == b.SatelliteID {
+				continue
+			}
+			if a.Overlaps(b, 0) {
+				v.add(SeverityError, "antenna_conflict", []string{a.ID, b.ID}, "%s antenna is booked by %s and %s at the same time",
+					v.in.Stations[a.StationID].Name, v.in.Satellites[a.SatelliteID].Name, v.in.Satellites[b.SatelliteID].Name)
+			}
+		}
+	}
+}
+
+// checkDutyCycle: SAR imaging draws far more power than solar panels supply
+// and heats the payload, so imaging time per orbit is capped.
+func (v *validator) checkDutyCycle(acts []Activity) {
+	limit := v.in.Limits.MaxImagingSecPerOrbit
+	reported := map[string]bool{}
+	for _, a := range acts {
+		if a.Type != ActivityImaging {
+			continue
+		}
+		sat, ok := v.in.Satellites[a.SatelliteID]
+		if !ok {
+			continue
+		}
+		period := sat.OrbitalPeriod()
+		windowStart := a.End.Add(-period)
+		total := 0.0
+		var ids []string
+		for _, b := range acts {
+			if b.Type == ActivityImaging && b.SatelliteID == a.SatelliteID && b.End.After(windowStart) && !b.Start.After(a.End) {
+				total += b.Duration().Seconds()
+				ids = append(ids, b.ID)
+			}
+		}
+		key := fmt.Sprint(ids)
+		if total > limit && !reported[key] {
+			reported[key] = true
+			v.add(SeverityError, "duty_cycle_exceeded", ids,
+				"%s images %.0f s within one orbit (%.0f min); power/thermal limit is %.0f s",
+				sat.Name, total, period.Minutes(), limit)
+		}
+	}
+}
+
+// simulateStorage plays activities forward per satellite: imaging fills the
+// recorder and downlinks drain it. Storage starts empty at the plan start.
+func (v *validator) simulateStorage(acts []Activity) []StorageProfile {
+	lim := v.in.Limits
+	bySat := map[int][]Activity{}
+	for _, a := range acts {
+		bySat[a.SatelliteID] = append(bySat[a.SatelliteID], a)
+	}
+	ids := make([]int, 0, len(v.in.Satellites))
+	for id := range v.in.Satellites {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+
+	var out []StorageProfile
+	for _, id := range ids {
+		sat := v.in.Satellites[id]
+		used := 0.0
+		pts := []StoragePoint{{Time: v.in.Plan.Start, UsedMB: 0}}
+		var pending []string // imaging activities whose data is still on board
+		for _, a := range bySat[id] {
+			pts = append(pts, StoragePoint{Time: a.Start, UsedMB: used})
+			switch a.Type {
+			case ActivityImaging:
+				used += lim.ImagingDataRateMBps[modeOrDefault(a.Mode)] * a.Duration().Seconds()
+				pending = append(pending, a.ID)
+				pts = append(pts, StoragePoint{Time: a.End, UsedMB: used})
+				if used > lim.StorageCapacityMB {
+					v.add(SeverityError, "storage_overflow", []string{a.ID},
+						"%s recorder would hold %.1f GB after this acquisition; capacity is %.0f GB — schedule a downlink first",
+						sat.Name, used/1000, lim.StorageCapacityMB/1000)
+				} else if used > 0.8*lim.StorageCapacityMB {
+					v.add(SeverityWarning, "storage_high", []string{a.ID}, "%s recorder reaches %.0f%% after this acquisition", sat.Name, 100*used/lim.StorageCapacityMB)
+				}
+			case ActivityDownlink:
+				if used == 0 {
+					v.add(SeverityWarning, "empty_downlink", []string{a.ID}, "downlink on %s transfers no data (recorder is empty)", sat.Name)
+					pts = append(pts, StoragePoint{Time: a.End, UsedMB: 0})
+					continue
+				}
+				capacity := lim.DownlinkRateMBps * a.Duration().Seconds()
+				if capacity >= used {
+					empty := a.Start.Add(time.Duration(used / lim.DownlinkRateMBps * float64(time.Second)))
+					used = 0
+					pending = nil
+					pts = append(pts, StoragePoint{Time: empty, UsedMB: 0}, StoragePoint{Time: a.End, UsedMB: 0})
+				} else {
+					used -= capacity
+					pts = append(pts, StoragePoint{Time: a.End, UsedMB: used})
+				}
+			}
+		}
+		pts = append(pts, StoragePoint{Time: v.in.Plan.End, UsedMB: used})
+		if used > 0 && len(pending) > 0 {
+			v.add(SeverityWarning, "data_not_downlinked", pending,
+				"%.1f GB imaged by %s is still on board at plan end; customers will not receive it", used/1000, sat.Name)
+		}
+		for i := range pts {
+			pts[i].UsedMB = math.Round(pts[i].UsedMB)
+		}
+		out = append(out, StorageProfile{SatelliteID: id, CapacityMB: lim.StorageCapacityMB, Points: pts})
+	}
+	return out
+}
+
+func modeOrDefault(m ImagingMode) ImagingMode {
+	if m == "" {
+		return ModeStripmap
+	}
+	return m
+}

@@ -23,7 +23,7 @@ func newServer(t *testing.T) *httptest.Server {
 	clock := func() time.Time { return now }
 	svc := usecase.NewService(repository.NewDemo(), repository.NewDemoStations(), propagator.SGP4{}, usecase.WithClock(clock))
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	srv := httptest.NewServer(NewRouter(svc, log, Config{Now: clock, AllowedOrigin: "http://localhost:5173"}))
+	srv := httptest.NewServer(NewRouter(svc, nil, log, Config{Now: clock, AllowedOrigin: "http://localhost:5173"}))
 	t.Cleanup(srv.Close)
 	return srv
 }
