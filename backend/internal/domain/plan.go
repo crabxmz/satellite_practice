@@ -23,6 +23,10 @@ type ActivityType string
 const (
 	ActivityImaging  ActivityType = "imaging"
 	ActivityDownlink ActivityType = "downlink"
+	// ActivityUplink is a commanding pass: the ground station sends the
+	// time-tagged command batch that the satellite will execute later.
+	// Without it, a "registered" plan never reaches the spacecraft.
+	ActivityUplink ActivityType = "uplink"
 )
 
 // ImagingMode is a SAR acquisition mode. Each mode trades area for detail
@@ -44,8 +48,25 @@ type Activity struct {
 	// Imaging only.
 	TargetID string
 	Mode     ImagingMode
-	// Downlink only.
+	// Downlink and uplink.
 	StationID string
+	// Locked marks an activity that is already committed on board (or in the
+	// past) when a revision is created. Its commands came from an earlier
+	// registration, so it cannot be edited and is not commanded again.
+	Locked bool
+}
+
+// IsGroundContact reports whether the activity uses a ground station.
+func (a Activity) IsGroundContact() bool {
+	return a.Type == ActivityDownlink || a.Type == ActivityUplink
+}
+
+// CanShareTime reports whether two activities on the same satellite may
+// overlap. An S-band command uplink and an X-band data downlink can run in
+// the same pass through the same station. Everything else needs the
+// satellite's full attention.
+func CanShareTime(a, b Activity) bool {
+	return a.IsGroundContact() && b.IsGroundContact() && a.Type != b.Type && a.StationID == b.StationID
 }
 
 // Duration returns how long the activity lasts.

@@ -19,14 +19,24 @@ import (
 )
 
 func newPlanServer(t *testing.T) *httptest.Server {
-	t.Helper()
-	clock := func() time.Time { return now }
-	svc := usecase.NewService(repository.NewDemo(), repository.NewDemoStations(), propagator.SGP4{}, usecase.WithClock(clock))
-	planner := usecase.NewPlanner(svc, repository.NewDemoTargets(), repository.NewPlans(), controlsystem.NewSimulated(clock), domain.DefaultLimits())
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	srv := httptest.NewServer(NewRouter(svc, planner, log, Config{Now: clock}))
-	t.Cleanup(srv.Close)
+	srv, _ := newPlanServerClock(t)
 	return srv
+}
+
+// newPlanServerClock also returns a pointer to the server's clock so tests
+// can move time forward and watch execution.
+func newPlanServerClock(t *testing.T) (*httptest.Server, *time.Time) {
+	t.Helper()
+	cur := now
+	clock := func() time.Time { return cur }
+	svc := usecase.NewService(repository.NewDemo(), repository.NewDemoStations(), propagator.SGP4{}, usecase.WithClock(clock))
+	outages := repository.NewOutages()
+	scs := controlsystem.NewSimulated(controlsystem.Config{Now: clock, Outages: outages})
+	planner := usecase.NewPlanner(svc, repository.NewDemoTargets(), repository.NewPlans(), scs, outages, domain.DefaultLimits())
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	srv := httptest.NewServer(NewRouter(svc, planner, log, Config{Now: clock, ClockSpeed: 60}))
+	t.Cleanup(srv.Close)
+	return srv, &cur
 }
 
 // call sends a JSON request as an operator and decodes the response.
@@ -80,7 +90,7 @@ func TestPlanningAPIWorkflow(t *testing.T) {
 		"version":    plan.Version,
 		"activities": []map[string]any{{"type": "imaging", "satelliteId": o.SatelliteID, "targetId": "ORD-104", "start": o.SuggestedStart, "end": o.SuggestedEnd}},
 	}, 200, &plan)
-	if plan.Validation.Errors != 0 || plan.Validation.Warnings == 0 {
+	if plan.Validation.Errors != 1 || plan.Validation.Issues[0].Code != "no_uplink" || plan.Validation.Warnings == 0 {
 		t.Fatalf("after imaging: %+v", plan.Validation.Issues)
 	}
 
@@ -93,7 +103,7 @@ func TestPlanningAPIWorkflow(t *testing.T) {
 	}
 
 	var props []proposalDTO
-	call(t, srv, "POST", base+"/proposals/downlinks", "alice", nil, 200, &props)
+	call(t, srv, "POST", base+"/proposals/contacts", "alice", nil, 200, &props)
 	if len(props) == 0 || props[0].Reason == "" {
 		t.Fatalf("proposals: %+v", props)
 	}
@@ -184,4 +194,92 @@ func TestPlanningInputErrors(t *testing.T) {
 	if len(targets) == 0 || lim.StorageCapacityMB == 0 {
 		t.Errorf("targets %d, limits %+v", len(targets), lim)
 	}
+}
+
+func TestExecutionAPI(t *testing.T) {
+	srv, clock := newPlanServerClock(t)
+	var plan planViewDTO
+	call(t, srv, "POST", "/api/v1/plans", "alice", map[string]any{"start": now.Add(30 * time.Minute), "durationHours": 24}, 201, &plan)
+	base := "/api/v1/plans/" + plan.ID
+
+	var opps []opportunityDTO
+	call(t, srv, "GET", "/api/v1/opportunities?target=ORD-101&start="+now.Add(3*time.Hour).Format(time.RFC3339)+"&duration=12h", "", nil, 200, &opps)
+	o := opps[0]
+	call(t, srv, "POST", base+"/activities", "alice", map[string]any{"version": plan.Version,
+		"activities": []map[string]any{{"type": "imaging", "satelliteId": o.SatelliteID, "targetId": "ORD-101", "start": o.SuggestedStart, "end": o.SuggestedEnd}}}, 200, &plan)
+	var props []proposalDTO
+	call(t, srv, "POST", base+"/proposals/contacts", "alice", nil, 200, &props)
+	acts := make([]activityDTO, len(props))
+	hasUplink := false
+	for i, p := range props {
+		acts[i] = p.Activity
+		hasUplink = hasUplink || p.Activity.Type == "uplink"
+	}
+	if !hasUplink {
+		t.Fatalf("automation proposed no uplink: %+v", props)
+	}
+	call(t, srv, "POST", base+"/activities", "alice", map[string]any{"version": plan.Version, "activities": acts}, 200, &plan)
+
+	var e errorDTO
+	call(t, srv, "GET", base+"/execution", "", nil, 409, &e) // not registered yet
+
+	call(t, srv, "POST", base+"/approve", "bob", map[string]any{"version": plan.Version}, 200, &plan)
+	var cmds commandsDTO
+	call(t, srv, "GET", base+"/commands", "", nil, 200, &cmds)
+	for _, c := range cmds.Commands {
+		if c.UplinkID == "" {
+			t.Fatalf("command %d has no uplink", c.Seq)
+		}
+	}
+	call(t, srv, "POST", base+"/register", "bob", map[string]any{"version": plan.Version}, 200, &plan)
+
+	var ex executionDTO
+	call(t, srv, "GET", base+"/execution", "", nil, 200, &ex)
+	if ex.Summary["planned"] != len(plan.Activities) || len(ex.Batches) == 0 || len(ex.Events) == 0 {
+		t.Fatalf("initial execution: %+v", ex.Summary)
+	}
+
+	// Take the station of the first downlink down, then run the plan.
+	var dl activityDTO
+	for _, a := range plan.Activities {
+		if a.Type == "downlink" {
+			dl = a
+			break
+		}
+	}
+	var out outageDTO
+	call(t, srv, "POST", "/api/v1/outages", "ops", map[string]any{"stationId": dl.StationID, "from": dl.Start.Add(-time.Minute), "to": dl.End.Add(time.Minute), "reason": "storm"}, 201, &out)
+	var outs []outageDTO
+	call(t, srv, "GET", "/api/v1/outages", "", nil, 200, &outs)
+	if len(outs) != 1 || outs[0].Reason != "storm" {
+		t.Fatalf("outages = %+v", outs)
+	}
+
+	var last time.Time
+	for _, a := range plan.Activities {
+		if a.End.After(last) {
+			last = a.End
+		}
+	}
+	*clock = last.Add(5 * time.Minute)
+	call(t, srv, "GET", base+"/execution", "", nil, 200, &ex)
+	if ex.States[dl.ID] != "failed" {
+		t.Fatalf("downlink during outage = %s", ex.States[dl.ID])
+	}
+	found := false
+	for _, a := range ex.Attention {
+		found = found || (a.Code == "downlink_failed" && a.Action == "revise")
+	}
+	if !found {
+		t.Errorf("attention = %+v", ex.Attention)
+	}
+
+	var cl map[string]any
+	call(t, srv, "GET", "/api/v1/clock", "", nil, 200, &cl)
+	if cl["speed"].(float64) != 60 {
+		t.Errorf("clock = %v", cl)
+	}
+	call(t, srv, "DELETE", "/api/v1/outages/"+out.ID, "ops", nil, 200, nil)
+	call(t, srv, "POST", fmt.Sprintf("/api/v1/satellites/%d/orbit-update", o.SatelliteID), "fdyn", map[string]any{"alongTrackShiftSec": 30}, 200, nil)
+	call(t, srv, "POST", "/api/v1/satellites/99001/orbit-update", "fdyn", map[string]any{"alongTrackShiftSec": 9999}, 400, nil)
 }

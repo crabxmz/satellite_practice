@@ -10,13 +10,15 @@ interface Props {
   stations: Map<string, GroundStation>;
   issues: Issue[];
   commands: Command[];
+  /** Every command of the plan, to show what an uplink carries. */
+  allCommands?: Command[];
   editable: boolean;
   onMove: (a: Activity, start: Date, end: Date) => void;
   onDelete: (a: Activity) => void;
 }
 
 /** Details of the selected activity: its issues, generated commands and edit controls. */
-export function Inspector({ activity: a, satelliteName, targets, stations, issues, commands, editable, onMove, onDelete }: Props) {
+export function Inspector({ activity: a, satelliteName, targets, stations, issues, commands, allCommands = [], editable: planEditable, onMove, onDelete }: Props) {
   if (!a) {
     return (
       <div className="inspector empty-state">
@@ -25,7 +27,10 @@ export function Inspector({ activity: a, satelliteName, targets, stations, issue
       </div>
     );
   }
+  const editable = planEditable && !a.locked;
   const mine = issues.filter((i) => i.activityIds.includes(a.id));
+  const carried = allCommands.filter((c) => c.uplinkId === a.id);
+  const carriedBy = commands.find((c) => c.uplinkId)?.uplinkId;
   const durationSec = (Date.parse(a.end) - Date.parse(a.start)) / 1000;
   const nudge = (ms: number) => {
     const { start, end } = shiftActivity(a, ms);
@@ -38,6 +43,11 @@ export function Inspector({ activity: a, satelliteName, targets, stations, issue
       <div className="inspector-head">
         <span className={`type-badge ${a.type}`}>{a.type}</span>
         <code>{a.id}</code>
+        {a.locked && (
+          <span className="lock-badge" title="Committed on board by an earlier registration; it cannot be changed in this revision">
+            🔒 committed
+          </span>
+        )}
       </div>
       <dl>
         <dt>Satellite</dt>
@@ -54,6 +64,21 @@ export function Inspector({ activity: a, satelliteName, targets, stations, issue
             <dt>Station</dt>
             <dd>{stations.get(a.stationId ?? "")?.name ?? a.stationId}</dd>
           </>
+        )}
+        {a.type === "uplink" ? (
+          <>
+            <dt>Carries</dt>
+            <dd>
+              {carried.length} commands for {new Set(carried.map((c) => c.activityId)).size} activities
+            </dd>
+          </>
+        ) : (
+          !a.locked && (
+            <>
+              <dt>Uplinked by</dt>
+              <dd>{carriedBy ? <code>{carriedBy}</code> : <span className="warn">no uplink in time</span>}</dd>
+            </>
+          )
         )}
         <dt>Start</dt>
         <dd>{utcDateTime(a.start).replace(/Z$/, "")}:{utcTime(a.start).slice(6)}Z</dd>

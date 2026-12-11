@@ -1,6 +1,8 @@
 import type { ApiErrorBody, GroundStation, GroundTrack, PassesResponse, Satellite } from "./types";
 import type {
   Change,
+  Execution,
+  Outage,
   CommandSequence,
   Issue,
   Limits,
@@ -119,8 +121,16 @@ export const api = {
     }),
   deleteActivity: (operator: string, planId: string, version: number, activityId: string) =>
     request<PlanView>("DELETE", `/plans/${planId}/activities/${activityId}`, { operator, query: { version } }),
-  proposeDownlinks: (operator: string, planId: string) =>
-    request<Proposal[]>("POST", `/plans/${planId}/proposals/downlinks`, { operator }),
+  proposeContacts: (operator: string, planId: string) =>
+    request<Proposal[]>("POST", `/plans/${planId}/proposals/contacts`, { operator }),
+  execution: (planId: string, signal?: AbortSignal) => getJSON<Execution>(`/plans/${planId}/execution`, undefined, signal),
+  outages: (signal?: AbortSignal) => getJSON<Outage[]>("/outages", undefined, signal),
+  addOutage: (operator: string, body: { stationId: string; from: Date; to: Date; reason: string }) =>
+    request<Outage>("POST", "/outages", { operator, body: { ...body, from: iso(body.from), to: iso(body.to) } }),
+  removeOutage: (operator: string, id: string) => request<{ status: string }>("DELETE", `/outages/${id}`, { operator }),
+  orbitUpdate: (operator: string, satelliteId: number, alongTrackShiftSec: number) =>
+    request<{ noradId: number }>("POST", `/satellites/${satelliteId}/orbit-update`, { operator, body: { alongTrackShiftSec } }),
+  clock: (signal?: AbortSignal) => getJSON<{ now: string; speed: number }>("/clock", undefined, signal),
   approve: (operator: string, planId: string, version: number) =>
     request<PlanView>("POST", `/plans/${planId}/approve`, { operator, body: { version } }),
   register: (operator: string, planId: string, version: number) =>

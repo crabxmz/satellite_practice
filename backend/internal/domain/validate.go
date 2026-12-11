@@ -38,6 +38,8 @@ type SpacecraftLimits struct {
 	MinImaging            time.Duration
 	MaxImaging            time.Duration
 	MinDownlink           time.Duration
+	MinUplink             time.Duration // command load + verification
+	UplinkMargin          time.Duration // batch must be on board this long before its first command
 	CommandLeadTime       time.Duration // commands must be uplinked this long before execution
 	MaxTLEAge             time.Duration // older elements make geometry checks unreliable
 }
@@ -55,6 +57,8 @@ func DefaultLimits() SpacecraftLimits {
 		MinImaging:            10 * time.Second,
 		MaxImaging:            60 * time.Second,
 		MinDownlink:           60 * time.Second,
+		MinUplink:             90 * time.Second,
+		UplinkMargin:          2 * time.Minute,
 		CommandLeadTime:       10 * time.Minute,
 		MaxTLEAge:             72 * time.Hour,
 	}
@@ -79,6 +83,22 @@ type ValidationInput struct {
 	Targets    map[string]Target
 	Contacts   []Pass
 	Incidence  map[string]IncidenceRange // by imaging activity ID
+	Outages    []Outage
+}
+
+// Outage is a period when a ground station cannot be used (maintenance,
+// weather, equipment failure).
+type Outage struct {
+	ID        string
+	StationID string
+	From, To  time.Time
+	Reason    string
+	CreatedBy string
+}
+
+// Covers reports whether the outage overlaps [from, to].
+func (o Outage) Covers(stationID string, from, to time.Time) bool {
+	return o.StationID == stationID && from.Before(o.To) && o.From.Before(to)
 }
 
 // StoragePoint is the onboard storage use at a moment.
@@ -121,6 +141,8 @@ func Validate(in ValidationInput) ValidationReport {
 		v.checkShape(a)
 	}
 	v.checkOrbitDataAge(acts)
+	v.checkOutages(acts)
+	v.checkUplinkCoverage(acts)
 	v.checkOverlaps(acts)
 	v.checkAntennaConflicts(acts)
 	v.checkDutyCycle(acts)
@@ -163,7 +185,10 @@ func (v *validator) checkShape(a Activity) {
 	if a.Start.Before(v.in.Plan.Start) || a.End.After(v.in.Plan.End) {
 		v.add(SeverityError, "outside_plan_window", ids, "%s on %s is outside the plan window", a.Type, sat.Name)
 	}
-	if a.Start.Before(v.in.Now.Add(lim.CommandLeadTime)) {
+	// Lead time only matters while commands can still be changed: for new
+	// activities in a draft. Locked activities and frozen plans are already
+	// committed, and their execution is tracked separately.
+	if !a.Locked && v.in.Plan.Status == PlanDraft && a.Start.Before(v.in.Now.Add(lim.CommandLeadTime)) {
 		v.add(SeverityError, "too_late_to_command", ids,
 			"%s on %s starts at %s, less than %s from now; commands cannot be uplinked in time",
 			a.Type, sat.Name, a.Start.Format("15:04:05Z"), lim.CommandLeadTime)
@@ -187,6 +212,19 @@ func (v *validator) checkShape(a Activity) {
 			v.add(SeverityError, "incidence_out_of_range", ids,
 				"incidence angle on %s varies %.1f°–%.1f°; SAR needs %.0f°–%.0f°",
 				t.Name, inc.MinDeg, inc.MaxDeg, lim.MinIncidenceDeg, lim.MaxIncidenceDeg)
+		}
+	case ActivityUplink:
+		st, ok := v.in.Stations[a.StationID]
+		if !ok {
+			v.add(SeverityError, "unknown_station", ids, "uplink references unknown station %q", a.StationID)
+			return
+		}
+		if a.Duration() < lim.MinUplink {
+			v.add(SeverityError, "short_uplink", ids, "uplink via %s lasts %s; loading and verifying a command batch needs %s", st.Name, a.Duration(), lim.MinUplink)
+		}
+		if !v.insideContact(a) {
+			v.add(SeverityError, "no_contact", ids, "%s is not visible from %s for the whole uplink %s–%s",
+				sat.Name, st.Name, a.Start.Format("15:04:05Z"), a.End.Format("15:04:05Z"))
 		}
 	case ActivityDownlink:
 		st, ok := v.in.Stations[a.StationID]
@@ -241,6 +279,99 @@ func (v *validator) checkOrbitDataAge(acts []Activity) {
 	}
 }
 
+// checkOutages: a ground contact during a station outage will not happen.
+func (v *validator) checkOutages(acts []Activity) {
+	for _, a := range acts {
+		if !a.IsGroundContact() {
+			continue
+		}
+		for _, o := range v.in.Outages {
+			if !o.Covers(a.StationID, a.Start, a.End) {
+				continue
+			}
+			if a.Locked {
+				// Already on board: it cannot be re-planned in this revision,
+				// but the operator must know it will fail.
+				v.add(SeverityWarning, "committed_contact_at_risk", []string{a.ID},
+					"committed %s at %s falls in a station outage (%s) and will fail; plan a replacement contact",
+					a.Type, v.in.Stations[a.StationID].Name, o.Reason)
+			} else {
+				v.add(SeverityError, "station_outage", []string{a.ID}, "%s at %s is during a station outage (%s, %s–%s)",
+					a.Type, v.in.Stations[a.StationID].Name, o.Reason, o.From.Format("15:04Z"), o.To.Format("15:04Z"))
+			}
+			break
+		}
+	}
+}
+
+// checkUplinkCoverage: time-tagged commands only run if they reached the
+// satellite in an uplink pass that ended, with margin, before the first
+// command. "Registered" is not "on board".
+func (v *validator) checkUplinkCoverage(acts []Activity) {
+	for _, a := range UncoveredActivities(acts, v.in.Limits.UplinkMargin) {
+		deadline := FirstCommandTime(a).Add(-v.in.Limits.UplinkMargin)
+		v.add(SeverityError, "no_uplink", []string{a.ID},
+			"commands for %s on %s must be uplinked by %s; no uplink of this satellite ends before then",
+			a.Type, v.in.Satellites[a.SatelliteID].Name, deadline.Format("15:04:05Z"))
+	}
+	for _, u := range acts {
+		if u.Type != ActivityUplink || u.Locked {
+			continue
+		}
+		used := false
+		for _, a := range acts {
+			if a.SatelliteID == u.SatelliteID && NeedsCommands(a) && CarryingUplink(acts, a, v.in.Limits.UplinkMargin) == u.ID {
+				used = true
+				break
+			}
+		}
+		if !used {
+			v.add(SeverityWarning, "empty_uplink", []string{u.ID}, "uplink via %s carries no commands; the contact could be released",
+				v.in.Stations[u.StationID].Name)
+		}
+	}
+}
+
+// NeedsCommands reports whether an activity produces on-board commands that
+// must still be uplinked. Uplinks are ground-driven, and locked activities
+// were commanded by an earlier registration.
+func NeedsCommands(a Activity) bool {
+	return a.Type != ActivityUplink && !a.Locked
+}
+
+// FirstCommandTime is when the earliest command of an activity runs.
+func FirstCommandTime(a Activity) time.Time { return a.Start.Add(-slewLead) }
+
+// CarryingUplink returns the ID of the uplink that delivers a's commands:
+// the latest uncommitted uplink of the same satellite that ends at least
+// margin before a's first command. It returns "" if there is none.
+func CarryingUplink(acts []Activity, a Activity, margin time.Duration) string {
+	deadline := FirstCommandTime(a).Add(-margin)
+	best := ""
+	var bestEnd time.Time
+	for _, u := range acts {
+		if u.Type != ActivityUplink || u.Locked || u.SatelliteID != a.SatelliteID || u.End.After(deadline) {
+			continue
+		}
+		if best == "" || u.End.After(bestEnd) {
+			best, bestEnd = u.ID, u.End
+		}
+	}
+	return best
+}
+
+// UncoveredActivities lists activities whose commands no uplink delivers in time.
+func UncoveredActivities(acts []Activity, margin time.Duration) []Activity {
+	var out []Activity
+	for _, a := range acts {
+		if NeedsCommands(a) && CarryingUplink(acts, a, margin) == "" {
+			out = append(out, a)
+		}
+	}
+	slices.SortFunc(out, func(x, y Activity) int { return x.Start.Compare(y.Start) })
+	return out
+}
+
 // checkOverlaps: a satellite does one thing at a time and needs time to
 // slew between activities.
 func (v *validator) checkOverlaps(acts []Activity) {
@@ -252,6 +383,9 @@ func (v *validator) checkOverlaps(acts []Activity) {
 			}
 			if b.Start.After(a.End.Add(v.in.Limits.SlewMargin)) {
 				break // sorted by start: nothing later can overlap a
+			}
+			if CanShareTime(a, b) {
+				continue
 			}
 			if a.Overlaps(b, v.in.Limits.SlewMargin) {
 				name := v.in.Satellites[a.SatelliteID].Name
@@ -271,7 +405,7 @@ func (v *validator) checkAntennaConflicts(acts []Activity) {
 	for i := range acts {
 		for j := i + 1; j < len(acts); j++ {
 			a, b := acts[i], acts[j]
-			if a.Type != ActivityDownlink || b.Type != ActivityDownlink || a.StationID != b.StationID || a.SatelliteID == b.SatelliteID {
+			if !a.IsGroundContact() || !b.IsGroundContact() || a.StationID != b.StationID || a.SatelliteID == b.SatelliteID {
 				continue
 			}
 			if a.Overlaps(b, 0) {

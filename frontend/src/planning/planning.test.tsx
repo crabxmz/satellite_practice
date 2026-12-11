@@ -5,6 +5,7 @@ import userEvent from "@testing-library/user-event";
 import { planActions, plannedOrders, severityByActivity, shiftActivity } from "./rules";
 import { PlanTimeline, type TimelineSatellite } from "./PlanTimeline";
 import { IssuesPanel, CommandTable, HistoryPanel } from "./Panels";
+import { Inspector } from "./Inspector";
 import { makeActivity, makePlan, TARGETS } from "../test/planFixtures";
 import { satelliteColor } from "../lib/colors";
 
@@ -137,6 +138,77 @@ describe("PlanTimeline", () => {
     bar.focus();
     await userEvent.keyboard("{ArrowLeft}");
     expect(onMove).not.toHaveBeenCalled();
+  });
+});
+
+describe("locked and executed activities", () => {
+  it("cannot drag or nudge a locked activity even in an editable draft", async () => {
+    const onMove = vi.fn();
+    const plan = makePlan({ activities: [makeActivity({ locked: true })] });
+    render(
+      <PlanTimeline
+        plan={plan}
+        satellites={[{ id: 99001, name: "SAR-DEMO-1", color: satelliteColor(0) }]}
+        stations={new Map()}
+        targets={new Map()}
+        proposals={[]}
+        severities={new Map()}
+        onSelect={() => {}}
+        editable
+        onMove={onMove}
+        now={new Date("2026-12-10T09:45:00Z")}
+        view={[new Date("2026-12-10T09:30:00Z"), new Date("2026-12-10T11:30:00Z")]}
+        onViewChange={() => {}}
+        states={{ "A-1": "completed" }}
+      />,
+    );
+    const bar = screen.getByTestId("activity-bar");
+    expect(bar).toHaveClass("locked");
+    expect(bar).toHaveClass("st-completed");
+    expect(bar.getAttribute("aria-label")).toMatch(/completed, locked/);
+    fireEvent.pointerDown(bar, { clientX: 300, pointerId: 1 });
+    fireEvent.pointerMove(bar, { clientX: 360, pointerId: 1 });
+    fireEvent.pointerUp(bar, { clientX: 360, pointerId: 1 });
+    bar.focus();
+    await userEvent.keyboard("{ArrowRight}");
+    expect(onMove).not.toHaveBeenCalled();
+  });
+
+  it("shows what an uplink carries and hides edit controls for committed work", () => {
+    const uplink = makeActivity({ id: "U-1", type: "uplink", stationId: "svb", targetId: undefined });
+    const cmd = (activityId: string, seq: number) => ({ seq, time: "2026-12-10T10:00:00Z", satelliteId: 99001, activityId, uplinkId: "U-1", opcode: "X", params: [] });
+    const { rerender } = render(
+      <Inspector
+        activity={uplink}
+        satelliteName={() => "SAR-DEMO-1"}
+        targets={new Map()}
+        stations={new Map()}
+        issues={[]}
+        commands={[]}
+        allCommands={[cmd("A-1", 1), cmd("A-1", 2), cmd("A-2", 3)]}
+        editable
+        onMove={() => {}}
+        onDelete={() => {}}
+      />,
+    );
+    expect(screen.getByText("3 commands for 2 activities")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Delete" })).toBeInTheDocument();
+
+    rerender(
+      <Inspector
+        activity={makeActivity({ locked: true })}
+        satelliteName={() => "SAR-DEMO-1"}
+        targets={new Map()}
+        stations={new Map()}
+        issues={[]}
+        commands={[]}
+        editable
+        onMove={() => {}}
+        onDelete={() => {}}
+      />,
+    );
+    expect(screen.getByText(/committed/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Delete" })).not.toBeInTheDocument();
   });
 });
 

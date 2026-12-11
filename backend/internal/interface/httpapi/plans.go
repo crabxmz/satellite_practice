@@ -24,7 +24,12 @@ type PlanningService interface {
 	AddActivities(ctx context.Context, actor, planID string, version int, items []usecase.NewActivity) (usecase.PlanView, error)
 	MoveActivity(ctx context.Context, actor, planID string, version int, activityID string, start, end time.Time) (usecase.PlanView, error)
 	DeleteActivity(ctx context.Context, actor, planID string, version int, activityID string) (usecase.PlanView, error)
-	ProposeDownlinks(ctx context.Context, planID string) ([]usecase.Proposal, error)
+	ProposeContacts(ctx context.Context, planID string) ([]usecase.Proposal, error)
+	Execution(ctx context.Context, planID string) (usecase.ExecutionView, error)
+	Outages(ctx context.Context) ([]domain.Outage, error)
+	AddOutage(ctx context.Context, actor, stationID string, from, to time.Time, reason string) (domain.Outage, error)
+	RemoveOutage(ctx context.Context, actor, id string) error
+	ApplyOrbitUpdate(ctx context.Context, actor string, satID int, shiftSec float64) (domain.Satellite, error)
 	Approve(ctx context.Context, actor, planID string, version int) (usecase.PlanView, error)
 	Register(ctx context.Context, actor, planID string, version int) (usecase.PlanView, error)
 	Revise(ctx context.Context, actor, planID string) (usecase.PlanView, error)
@@ -179,8 +184,8 @@ func (h *planHandlers) deleteActivity(w http.ResponseWriter, r *http.Request) {
 	h.respondView(w, r, v, err, http.StatusOK)
 }
 
-func (h *planHandlers) proposeDownlinks(w http.ResponseWriter, r *http.Request) {
-	props, err := h.svc.ProposeDownlinks(r.Context(), r.PathValue("id"))
+func (h *planHandlers) proposeContacts(w http.ResponseWriter, r *http.Request) {
+	props, err := h.svc.ProposeContacts(r.Context(), r.PathValue("id"))
 	if err != nil {
 		h.fail(w, r, err)
 		return
@@ -243,6 +248,77 @@ func (h *planHandlers) commands(w http.ResponseWriter, r *http.Request) {
 		out.Commands[i] = toCommand(c)
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *planHandlers) execution(w http.ResponseWriter, r *http.Request) {
+	v, err := h.svc.Execution(r.Context(), r.PathValue("id"))
+	if err != nil {
+		h.failPlan(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, toExecution(v))
+}
+
+func (h *planHandlers) listOutages(w http.ResponseWriter, r *http.Request) {
+	list, err := h.svc.Outages(r.Context())
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	out := make([]outageDTO, len(list))
+	for i, o := range list {
+		out[i] = toOutage(o)
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+type outageReq struct {
+	StationID string    `json:"stationId"`
+	From      time.Time `json:"from"`
+	To        time.Time `json:"to"`
+	Reason    string    `json:"reason"`
+}
+
+func (h *planHandlers) addOutage(w http.ResponseWriter, r *http.Request) {
+	var req outageReq
+	if !h.decode(w, r, &req) {
+		return
+	}
+	o, err := h.svc.AddOutage(r.Context(), operator(r), req.StationID, req.From, req.To, req.Reason)
+	if err != nil {
+		h.failPlan(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, toOutage(o))
+}
+
+func (h *planHandlers) removeOutage(w http.ResponseWriter, r *http.Request) {
+	if err := h.svc.RemoveOutage(r.Context(), operator(r), r.PathValue("oid")); err != nil {
+		h.failPlan(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "removed"})
+}
+
+type orbitUpdateReq struct {
+	AlongTrackShiftSec float64 `json:"alongTrackShiftSec"`
+}
+
+func (h *planHandlers) orbitUpdate(w http.ResponseWriter, r *http.Request) {
+	id, ok := h.pathID(w, r)
+	if !ok {
+		return
+	}
+	var req orbitUpdateReq
+	if !h.decode(w, r, &req) {
+		return
+	}
+	sat, err := h.svc.ApplyOrbitUpdate(r.Context(), operator(r), id, req.AlongTrackShiftSec)
+	if err != nil {
+		h.failPlan(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"noradId": sat.NoradID, "line1": sat.TLE.Line1, "line2": sat.TLE.Line2})
 }
 
 // --- helpers -------------------------------------------------------------------

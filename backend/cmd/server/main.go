@@ -7,7 +7,10 @@
 //	CELESTRAK_URL  CelesTrak query URL                  (default STRIX name query)
 //	CORS_ORIGIN    allowed browser origin for dev       (default http://localhost:5173)
 //	STATIC_DIR     serve a built frontend from here     (default: disabled)
-//	SEED_PLAN      create a demo draft plan at startup  (default true)
+//	SEED_PLAN      seed a registered plan and a draft   (default true)
+//	SIM_SPEED      simulation clock acceleration        (default 1 = real time)
+//	SIM_UPLINK_FAIL_RATE   chance an uplink pass fails   (default 0.05)
+//	SIM_PAYLOAD_FAIL_RATE  chance an acquisition fails   (default 0.03)
 package main
 
 import (
@@ -17,6 +20,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -25,6 +29,7 @@ import (
 	"github.com/crabxmz/stallite_practice/backend/internal/infrastructure/propagator"
 	"github.com/crabxmz/stallite_practice/backend/internal/infrastructure/repository"
 	"github.com/crabxmz/stallite_practice/backend/internal/interface/httpapi"
+	"github.com/crabxmz/stallite_practice/backend/internal/simclock"
 	"github.com/crabxmz/stallite_practice/backend/internal/usecase"
 )
 
@@ -41,16 +46,26 @@ func run(log *slog.Logger) error {
 	defer stop()
 
 	// Composition root: the only place that knows about concrete adapters.
+	clock := simclock.New(envFloat("SIM_SPEED", 1))
+	if clock.Speed() != 1 {
+		log.Info("simulation clock accelerated", "speed", clock.Speed())
+	}
 	var sats usecase.SatelliteRepository = repository.NewDemoAt(time.Now())
 	if env("TLE_SOURCE", "demo") == "celestrak" {
 		sats = repository.NewCelesTrak(os.Getenv("CELESTRAK_URL"), 6*time.Hour, repository.NewDemoAt(time.Now()), log)
 		log.Info("using CelesTrak TLE source")
 	}
-	svc := usecase.NewService(sats, repository.NewDemoStations(), propagator.SGP4{})
-	planner := usecase.NewPlanner(svc, repository.NewDemoTargets(), repository.NewPlans(),
-		controlsystem.NewSimulated(time.Now), domain.DefaultLimits())
+	svc := usecase.NewService(sats, repository.NewDemoStations(), propagator.SGP4{}, usecase.WithClock(clock.Now))
+	outages := repository.NewOutages()
+	control := controlsystem.NewSimulated(controlsystem.Config{
+		Now:             clock.Now,
+		UplinkFailRate:  envFloat("SIM_UPLINK_FAIL_RATE", 0.05),
+		PayloadFailRate: envFloat("SIM_PAYLOAD_FAIL_RATE", 0.03),
+		Outages:         outages,
+	})
+	planner := usecase.NewPlanner(svc, repository.NewDemoTargets(), repository.NewPlans(), control, outages, domain.DefaultLimits())
 	if env("SEED_PLAN", "true") == "true" {
-		if err := seedDemoPlan(ctx, planner); err != nil {
+		if err := seedDemoPlans(ctx, planner, clock.Now()); err != nil {
 			log.Warn("could not seed demo plan", "err", err)
 		}
 	}
@@ -59,6 +74,8 @@ func run(log *slog.Logger) error {
 		Addr: env("ADDR", ":8080"),
 		Handler: httpapi.NewRouter(svc, planner, log, httpapi.Config{
 			AllowedOrigin: env("CORS_ORIGIN", "http://localhost:5173"),
+			Now:           clock.Now,
+			ClockSpeed:    clock.Speed(),
 			StaticDir:     os.Getenv("STATIC_DIR"),
 		}),
 		ReadHeaderTimeout: 5 * time.Second,
@@ -84,6 +101,15 @@ func run(log *slog.Logger) error {
 		return srv.Shutdown(shutdownCtx)
 	}
 	return nil
+}
+
+func envFloat(key string, def float64) float64 {
+	if v := os.Getenv(key); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil {
+			return f
+		}
+	}
+	return def
 }
 
 func env(key, def string) string {

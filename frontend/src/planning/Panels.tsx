@@ -124,6 +124,7 @@ export function CommandTable({
               <th>Opcode</th>
               <th>Parameters</th>
               <th>Activity</th>
+              <th>Uplink</th>
             </tr>
           </thead>
           <tbody>
@@ -139,6 +140,7 @@ export function CommandTable({
                 <td>
                   <code>{c.activityId}</code>
                 </td>
+                <td>{c.uplinkId ? <code>{c.uplinkId}</code> : <span className="warn">none</span>}</td>
               </tr>
             ))}
           </tbody>

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerE
 import { scaleTime } from "d3-scale";
 import { utcFormat } from "d3-time-format";
 
-import type { Activity, PlanView, Proposal, Severity, Target } from "../api/planTypes";
+import type { Activity, ActivityState, PlanView, Proposal, Severity, Target } from "../api/planTypes";
 import type { GroundStation } from "../api/types";
 import { useElementWidth } from "../hooks/usePolling";
 import { rgb, type RGB } from "../lib/colors";
@@ -36,6 +36,8 @@ interface Props {
   now: Date;
   view: [Date, Date];
   onViewChange: (v: [Date, Date]) => void;
+  /** Execution states from telemetry; when present, bars show what actually happened. */
+  states?: Record<string, ActivityState>;
 }
 
 const LABEL_W = 110;
@@ -49,8 +51,9 @@ const DRAG_THRESHOLD_PX = 3;
 const MIN_SPAN_MS = 10 * 60_000;
 const NUDGE_MS = 10_000;
 
-const COLORS = { imaging: "#f59e0b", downlink: "#38bdf8" } as const;
+export const ACTIVITY_COLORS = { imaging: "#f59e0b", downlink: "#38bdf8", uplink: "#a78bfa" } as const;
 const fmtTick = utcFormat("%H:%M");
+const STATE_GLYPH: Partial<Record<ActivityState, string>> = { completed: "✓", failed: "✕", missed: "⊘", cancelled: "–", in_progress: "▶", on_board: "●" };
 
 interface Drag {
   id: string;
@@ -67,8 +70,9 @@ interface Drag {
  * operator sees what is wrong where it is wrong.
  */
 export function PlanTimeline(props: Props) {
-  const { plan, satellites, stations, targets, proposals, severities, highlight, selectedId, onSelect, editable, onMove, now, view, onViewChange } =
+  const { plan, satellites, stations, targets, proposals, severities, highlight, selectedId, onSelect, editable, onMove, now, view, onViewChange, states } =
     props;
+  const canEdit = (a: Activity) => editable && !a.locked;
   const [ref, width] = useElementWidth<HTMLDivElement>(900);
   const svgRef = useRef<SVGSVGElement>(null);
   const [drag, setDrag] = useState<Drag>();
@@ -104,7 +108,7 @@ export function PlanTimeline(props: Props) {
   const visible = (s: string, e: string) => Date.parse(e) >= view[0].getTime() && Date.parse(s) <= view[1].getTime();
 
   const onPointerDown = (e: PointerEvent<SVGRectElement>, a: Activity) => {
-    if (!editable) return;
+    if (!canEdit(a)) return;
     e.currentTarget.setPointerCapture?.(e.pointerId);
     setDrag({ id: a.id, startX: e.clientX, deltaMs: 0, moved: false });
   };
@@ -126,15 +130,18 @@ export function PlanTimeline(props: Props) {
     if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
       onSelect(a.id);
-    } else if (editable && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+    } else if (canEdit(a) && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
       e.preventDefault();
       const { start, end } = shiftActivity(a, (e.key === "ArrowLeft" ? -1 : 1) * NUDGE_MS * (e.shiftKey ? 6 : 1));
       onMove(a, start, end);
     }
   };
 
-  const label = (a: Activity) =>
-    a.type === "imaging" ? (targets.get(a.targetId ?? "")?.name ?? a.targetId ?? "imaging") : (stations.get(a.stationId ?? "")?.name ?? a.stationId ?? "downlink");
+  const label = (a: Activity) => {
+    if (a.type === "imaging") return targets.get(a.targetId ?? "")?.name ?? a.targetId ?? "imaging";
+    const st = stations.get(a.stationId ?? "")?.name ?? a.stationId ?? "";
+    return `${a.type === "uplink" ? "↑" : "↓"} ${st}`;
+  };
 
   return (
     <div ref={ref} className="plan-timeline">
@@ -154,6 +161,10 @@ export function PlanTimeline(props: Props) {
           <pattern id="proposal-hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
             <rect width="6" height="6" fill="rgba(56,189,248,0.12)" />
             <line x1="0" y1="0" x2="0" y2="6" stroke="rgba(56,189,248,0.6)" strokeWidth="2" />
+          </pattern>
+          <pattern id="proposal-hatch-uplink" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+            <rect width="6" height="6" fill="rgba(167,139,250,0.14)" />
+            <line x1="0" y1="0" x2="0" y2="6" stroke="rgba(167,139,250,0.75)" strokeWidth="2" />
           </pattern>
         </defs>
 
@@ -225,10 +236,10 @@ export function PlanTimeline(props: Props) {
                   width={Math.max(8, x(new Date(a.end)) - x0)}
                   height={ACT_H}
                   rx={3}
-                  fill="url(#proposal-hatch)"
-                  className="proposal-bar"
+                  fill={a.type === "uplink" ? "url(#proposal-hatch-uplink)" : "url(#proposal-hatch)"}
+                  className={`proposal-bar ${a.type}`}
                 >
-                  <title>{`Proposed downlink · ${p.reason}`}</title>
+                  <title>{`Proposed ${a.type} · ${p.reason}`}</title>
                 </rect>
               );
             })}
@@ -244,7 +255,17 @@ export function PlanTimeline(props: Props) {
               const y = AXIS_H + rowOf.get(a.satelliteId)! * ROW_H + ACT_Y;
               const sev = severities.get(a.id);
               const selected = a.id === selectedId;
-              const cls = ["activity-bar", a.type, sev ? `sev-${sev}` : "", selected ? "selected" : "", editable ? "editable" : "", shifted ? "dragging" : ""]
+              const state = states?.[a.id];
+              const cls = [
+                "activity-bar",
+                a.type,
+                sev ? `sev-${sev}` : "",
+                selected ? "selected" : "",
+                canEdit(a) ? "editable" : "",
+                a.locked ? "locked" : "",
+                state ? `st-${state}` : "",
+                shifted ? "dragging" : "",
+              ]
                 .filter(Boolean)
                 .join(" ");
               return (
@@ -253,27 +274,33 @@ export function PlanTimeline(props: Props) {
                     data-testid="activity-bar"
                     data-id={a.id}
                     data-severity={sev ?? "ok"}
+                    data-state={state}
                     x={x0}
                     y={y}
                     width={w}
                     height={ACT_H}
                     rx={3}
-                    fill={COLORS[a.type]}
+                    fill={ACTIVITY_COLORS[a.type]}
                     className={cls}
                     tabIndex={0}
                     role="button"
                     aria-pressed={selected}
-                    aria-label={`${a.type} ${label(a)} at ${utcTime(a.start)}Z${sev ? `, has ${sev}` : ""}`}
+                    aria-label={`${a.type} ${label(a)} at ${utcTime(a.start)}Z${state ? `, ${state.replace("_", " ")}` : ""}${a.locked ? ", locked" : ""}${sev ? `, has ${sev}` : ""}`}
                     onPointerDown={(ev) => onPointerDown(ev, a)}
                     onPointerMove={onPointerMove}
                     onPointerUp={() => onPointerUp(a)}
                     onKeyDown={(ev) => onKeyDown(ev, a)}
                   >
-                    <title>{`${a.type === "imaging" ? "Imaging" : "Downlink"} · ${label(a)}\n${utcTime(a.start)}–${utcTime(a.end)}Z (${formatDuration((Date.parse(a.end) - Date.parse(a.start)) / 1000)})`}</title>
+                    <title>{`${a.type} · ${label(a)}${state ? ` · ${state.replace("_", " ")}` : ""}${a.locked ? " · locked (committed on board)" : ""}\n${utcTime(a.start)}–${utcTime(a.end)}Z (${formatDuration((Date.parse(a.end) - Date.parse(a.start)) / 1000)})`}</title>
                   </rect>
                   {w > 54 && !shifted && (
                     <text x={x0 + 5} y={y + ACT_H / 2 + 4} className="activity-label" pointerEvents="none">
                       {label(a)}
+                    </text>
+                  )}
+                  {state && STATE_GLYPH[state] && !shifted && (
+                    <text x={x0 + w / 2} y={y - 3} textAnchor="middle" className={`state-glyph ${state}`} pointerEvents="none">
+                      {STATE_GLYPH[state]}
                     </text>
                   )}
                   {shifted && (

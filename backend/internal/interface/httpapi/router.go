@@ -21,6 +21,8 @@ type Config struct {
 	// RequestTimeout bounds the work done for one API request.
 	RequestTimeout time.Duration
 	Now            func() time.Time
+	// ClockSpeed is the simulation acceleration factor reported to clients.
+	ClockSpeed float64
 }
 
 // NewRouter builds the HTTP handler with all routes and middleware. The
@@ -32,10 +34,14 @@ func NewRouter(svc Tracker, planner PlanningService, log *slog.Logger, cfg Confi
 	if cfg.RequestTimeout == 0 {
 		cfg.RequestTimeout = 15 * time.Second
 	}
-	h := &handlers{svc: svc, log: log, now: cfg.Now}
+	if cfg.ClockSpeed == 0 {
+		cfg.ClockSpeed = 1
+	}
+	h := &handlers{svc: svc, log: log, now: cfg.Now, speed: cfg.ClockSpeed}
 
 	api := http.NewServeMux()
 	api.HandleFunc("GET /api/v1/healthz", h.health)
+	api.HandleFunc("GET /api/v1/clock", h.clock)
 	api.HandleFunc("GET /api/v1/satellites", h.listSatellites)
 	api.HandleFunc("GET /api/v1/satellites/{id}", h.getSatellite)
 	api.HandleFunc("GET /api/v1/satellites/{id}/groundtrack", h.groundTrack)
@@ -52,7 +58,12 @@ func NewRouter(svc Tracker, planner PlanningService, log *slog.Logger, cfg Confi
 		api.HandleFunc("POST /api/v1/plans/{id}/activities", p.addActivities)
 		api.HandleFunc("PATCH /api/v1/plans/{id}/activities/{aid}", p.moveActivity)
 		api.HandleFunc("DELETE /api/v1/plans/{id}/activities/{aid}", p.deleteActivity)
-		api.HandleFunc("POST /api/v1/plans/{id}/proposals/downlinks", p.proposeDownlinks)
+		api.HandleFunc("POST /api/v1/plans/{id}/proposals/contacts", p.proposeContacts)
+		api.HandleFunc("GET /api/v1/plans/{id}/execution", p.execution)
+		api.HandleFunc("GET /api/v1/outages", p.listOutages)
+		api.HandleFunc("POST /api/v1/outages", p.addOutage)
+		api.HandleFunc("DELETE /api/v1/outages/{oid}", p.removeOutage)
+		api.HandleFunc("POST /api/v1/satellites/{id}/orbit-update", p.orbitUpdate)
 		api.HandleFunc("POST /api/v1/plans/{id}/approve", p.approve)
 		api.HandleFunc("POST /api/v1/plans/{id}/register", p.register)
 		api.HandleFunc("POST /api/v1/plans/{id}/revisions", p.revise)

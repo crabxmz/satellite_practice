@@ -20,13 +20,15 @@ type Command struct {
 	Time        time.Time
 	SatelliteID int
 	ActivityID  string
-	Opcode      string
-	Params      []Param
+	// UplinkID is the uplink pass that carries this command to the satellite.
+	UplinkID string
+	Opcode   string
+	Params   []Param
 }
 
 func (c Command) canonical() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%d|%d|%s|%s|%s", c.SatelliteID, c.Seq, c.Time.UTC().Format(time.RFC3339), c.ActivityID, c.Opcode)
+	fmt.Fprintf(&b, "%d|%d|%s|%s|%s|%s", c.SatelliteID, c.Seq, c.Time.UTC().Format(time.RFC3339), c.ActivityID, c.UplinkID, c.Opcode)
 	for _, p := range c.Params {
 		fmt.Fprintf(&b, "|%s=%s", p.Key, p.Value)
 	}
@@ -50,8 +52,12 @@ const (
 func GenerateCommands(p Plan, targets map[string]Target, stations map[string]GroundStation, limits SpacecraftLimits) ([]Command, string) {
 	var cmds []Command
 	for _, a := range p.Activities {
+		if !NeedsCommands(a) {
+			continue // uplinks are ground-driven; locked activities were commanded earlier
+		}
+		uplink := CarryingUplink(p.Activities, a, limits.UplinkMargin)
 		add := func(t time.Time, op string, params ...Param) {
-			cmds = append(cmds, Command{Time: t.UTC(), SatelliteID: a.SatelliteID, ActivityID: a.ID, Opcode: op, Params: params})
+			cmds = append(cmds, Command{Time: t.UTC(), SatelliteID: a.SatelliteID, ActivityID: a.ID, UplinkID: uplink, Opcode: op, Params: params})
 		}
 		switch a.Type {
 		case ActivityImaging:
@@ -86,6 +92,31 @@ func GenerateCommands(p Plan, targets map[string]Target, stations map[string]Gro
 		cmds[i].Seq = seq[cmds[i].SatelliteID]
 	}
 	return cmds, Checksum(cmds)
+}
+
+// UplinkBatch is the set of commands one uplink pass delivers.
+type UplinkBatch struct {
+	UplinkID    string
+	SatelliteID int
+	StationID   string
+	Start, End  time.Time
+	Commands    int
+}
+
+// Batches groups commands by the uplink that carries them, in uplink order.
+func Batches(p Plan, cmds []Command) []UplinkBatch {
+	count := map[string]int{}
+	for _, c := range cmds {
+		count[c.UplinkID]++
+	}
+	var out []UplinkBatch
+	for _, a := range p.Activities {
+		if a.Type == ActivityUplink && !a.Locked {
+			out = append(out, UplinkBatch{UplinkID: a.ID, SatelliteID: a.SatelliteID, StationID: a.StationID, Start: a.Start, End: a.End, Commands: count[a.ID]})
+		}
+	}
+	slices.SortFunc(out, func(x, y UplinkBatch) int { return x.End.Compare(y.End) })
+	return out
 }
 
 // Checksum is the SHA-256 of the canonical command list.

@@ -57,6 +57,7 @@ type activityDTO struct {
 	TargetID    string    `json:"targetId,omitempty"`
 	Mode        string    `json:"mode,omitempty"`
 	StationID   string    `json:"stationId,omitempty"`
+	Locked      bool      `json:"locked,omitempty"`
 }
 
 type issueDTO struct {
@@ -149,8 +150,11 @@ type commandDTO struct {
 	Time        time.Time  `json:"time"`
 	SatelliteID int        `json:"satelliteId"`
 	ActivityID  string     `json:"activityId"`
+	UplinkID    string     `json:"uplinkId,omitempty"`
 	Opcode      string     `json:"opcode"`
 	Params      []paramDTO `json:"params"`
+	State       string     `json:"state,omitempty"`
+	Detail      string     `json:"detail,omitempty"`
 }
 
 type commandsDTO struct {
@@ -192,7 +196,7 @@ func toOpportunity(o usecase.Opportunity) opportunityDTO {
 }
 
 func toActivity(a domain.Activity) activityDTO {
-	return activityDTO{ID: a.ID, Type: string(a.Type), SatelliteID: a.SatelliteID, Start: a.Start, End: a.End, TargetID: a.TargetID, Mode: string(a.Mode), StationID: a.StationID}
+	return activityDTO{ID: a.ID, Type: string(a.Type), SatelliteID: a.SatelliteID, Start: a.Start, End: a.End, TargetID: a.TargetID, Mode: string(a.Mode), StationID: a.StationID, Locked: a.Locked}
 }
 
 func toIssues(issues []domain.Issue) []issueDTO {
@@ -275,5 +279,92 @@ func toCommand(c domain.Command) commandDTO {
 	for i, p := range c.Params {
 		params[i] = paramDTO{Key: p.Key, Value: p.Value}
 	}
-	return commandDTO{Seq: c.Seq, Time: c.Time, SatelliteID: c.SatelliteID, ActivityID: c.ActivityID, Opcode: c.Opcode, Params: params}
+	return commandDTO{Seq: c.Seq, Time: c.Time, SatelliteID: c.SatelliteID, ActivityID: c.ActivityID, UplinkID: c.UplinkID, Opcode: c.Opcode, Params: params}
+}
+
+// --- execution -----------------------------------------------------------------
+
+type batchDTO struct {
+	UplinkID    string    `json:"uplinkId"`
+	SatelliteID int       `json:"satelliteId"`
+	StationID   string    `json:"stationId"`
+	Start       time.Time `json:"start"`
+	End         time.Time `json:"end"`
+	Commands    int       `json:"commands"`
+	State       string    `json:"state"`
+	Detail      string    `json:"detail,omitempty"`
+}
+
+type eventDTO struct {
+	Time           time.Time `json:"time"`
+	RegistrationID string    `json:"registrationId"`
+	SatelliteID    int       `json:"satelliteId,omitempty"`
+	ActivityID     string    `json:"activityId,omitempty"`
+	Kind           string    `json:"kind"`
+	Severity       string    `json:"severity,omitempty"`
+	Message        string    `json:"message"`
+}
+
+type attentionDTO struct {
+	Severity    string   `json:"severity"`
+	Code        string   `json:"code"`
+	Message     string   `json:"message"`
+	ActivityIDs []string `json:"activityIds"`
+	Action      string   `json:"action,omitempty"`
+}
+
+type executionDTO struct {
+	PlanID    string            `json:"planId"`
+	Status    string            `json:"status"`
+	AsOf      time.Time         `json:"asOf"`
+	States    map[string]string `json:"states"`
+	Summary   map[string]int    `json:"summary"`
+	Attention []attentionDTO    `json:"attention"`
+	Batches   []batchDTO        `json:"batches"`
+	Commands  []commandDTO      `json:"commands"`
+	Events    []eventDTO        `json:"events"`
+}
+
+type outageDTO struct {
+	ID        string    `json:"id"`
+	StationID string    `json:"stationId"`
+	From      time.Time `json:"from"`
+	To        time.Time `json:"to"`
+	Reason    string    `json:"reason"`
+	CreatedBy string    `json:"createdBy,omitempty"`
+}
+
+func toOutage(o domain.Outage) outageDTO {
+	return outageDTO{ID: o.ID, StationID: o.StationID, From: o.From, To: o.To, Reason: o.Reason, CreatedBy: o.CreatedBy}
+}
+
+func toExecution(v usecase.ExecutionView) executionDTO {
+	out := executionDTO{
+		PlanID: v.Plan.ID, Status: string(v.Plan.Status), AsOf: v.AsOf,
+		States: map[string]string{}, Summary: map[string]int{},
+		Attention: make([]attentionDTO, len(v.Report.Attention)),
+		Batches:   make([]batchDTO, len(v.Batches)),
+		Commands:  make([]commandDTO, len(v.Commands)),
+		Events:    make([]eventDTO, len(v.Events)),
+	}
+	for id, s := range v.Report.States {
+		out.States[id] = string(s)
+	}
+	for s, n := range v.Report.Summary {
+		out.Summary[string(s)] = n
+	}
+	for i, a := range v.Report.Attention {
+		out.Attention[i] = attentionDTO{Severity: string(a.Severity), Code: a.Code, Message: a.Message, ActivityIDs: a.ActivityIDs, Action: a.Action}
+	}
+	for i, b := range v.Batches {
+		out.Batches[i] = batchDTO{UplinkID: b.UplinkID, SatelliteID: b.SatelliteID, StationID: b.StationID, Start: b.Start, End: b.End, Commands: b.Commands, State: string(b.State), Detail: b.Detail}
+	}
+	for i, c := range v.Commands {
+		out.Commands[i] = toCommand(c.Command)
+		out.Commands[i].State, out.Commands[i].Detail = string(c.State), c.Detail
+	}
+	for i, e := range v.Events {
+		out.Events[i] = eventDTO{Time: e.Time, RegistrationID: e.RegistrationID, SatelliteID: e.SatelliteID, ActivityID: e.ActivityID, Kind: e.Kind, Severity: string(e.Severity), Message: e.Message}
+	}
+	return out
 }

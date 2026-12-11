@@ -1,7 +1,7 @@
 // Mirrors backend/internal/interface/httpapi/plan_dto.go.
 import type { Pass } from "./types";
 
-export type ActivityType = "imaging" | "downlink";
+export type ActivityType = "imaging" | "downlink" | "uplink";
 export type PlanStatus = "draft" | "approved" | "registered" | "superseded";
 export type Severity = "error" | "warning";
 
@@ -50,9 +50,11 @@ export interface Activity {
   targetId?: string;
   mode?: string;
   stationId?: string;
+  /** Committed on board by an earlier registration: read-only in revisions. */
+  locked?: boolean;
 }
 
-export type NewActivity = Omit<Activity, "id">;
+export type NewActivity = Omit<Activity, "id" | "locked">;
 
 export interface Issue {
   severity: Severity;
@@ -123,8 +125,66 @@ export interface Command {
   time: string;
   satelliteId: number;
   activityId: string;
+  uplinkId?: string;
   opcode: string;
   params: { key: string; value: string }[];
+  state?: CommandState;
+  detail?: string;
+}
+
+// --- execution ---
+
+export type CommandState = "pending" | "on_board" | "executed" | "failed" | "skipped" | "cancelled";
+export type ActivityState = "planned" | "on_board" | "in_progress" | "completed" | "failed" | "missed" | "cancelled" | "unknown";
+
+export interface UplinkBatch {
+  uplinkId: string;
+  satelliteId: number;
+  stationId: string;
+  start: string;
+  end: string;
+  commands: number;
+  state: "scheduled" | "on_board" | "failed" | "cancelled";
+  detail?: string;
+}
+
+export interface ExecEvent {
+  time: string;
+  registrationId: string;
+  satelliteId?: number;
+  activityId?: string;
+  kind: string;
+  severity?: Severity;
+  message: string;
+}
+
+export interface Attention {
+  severity: Severity;
+  code: string;
+  message: string;
+  activityIds: string[];
+  action?: "revise";
+}
+
+export interface Execution {
+  planId: string;
+  status: PlanStatus;
+  asOf: string;
+  states: Record<string, ActivityState>;
+  summary: Partial<Record<ActivityState, number>>;
+  attention: Attention[];
+  batches: UplinkBatch[];
+  commands: Command[];
+  events: ExecEvent[];
+}
+
+export interface Outage {
+  id: string;
+  stationId: string;
+  from: string;
+  to: string;
+  reason: string;
+  createdBy?: string;
 }
 
 export interface CommandSequence {

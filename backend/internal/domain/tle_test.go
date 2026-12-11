@@ -80,3 +80,22 @@ func TestParseTLEText(t *testing.T) {
 func fixChecksum(line string) string {
 	return line[:68] + string(rune('0'+TLEChecksum(line)))
 }
+
+func TestShiftAlongTrack(t *testing.T) {
+	sat, _ := ParseTLE(issName, issLine1, issLine2)
+	moved, err := ShiftAlongTrack(sat, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 15.72 rev/day = 0.06550 deg/s → +1.9652° of mean anomaly.
+	if moved.TLE.Line2[43:51] != "326.9940" {
+		t.Errorf("mean anomaly field = %q", moved.TLE.Line2[43:51])
+	}
+	if moved.TLE.Line1 != sat.TLE.Line1 || moved.Epoch != sat.Epoch {
+		t.Error("only the mean anomaly may change")
+	}
+	back, _ := ShiftAlongTrack(moved, -30)
+	if back.TLE.Line2[43:51] != sat.TLE.Line2[43:51] {
+		t.Errorf("round trip = %q", back.TLE.Line2[43:51])
+	}
+}

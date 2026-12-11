@@ -25,9 +25,16 @@ type Tracker interface {
 }
 
 type handlers struct {
-	svc Tracker
-	log *slog.Logger
-	now func() time.Time
+	svc   Tracker
+	log   *slog.Logger
+	now   func() time.Time
+	speed float64
+}
+
+// clock reports the server's (possibly accelerated) time so that every
+// client renders "now" identically, whatever its own clock says.
+func (h *handlers) clock(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"now": h.now().UTC(), "speed": h.speed})
 }
 
 func (h *handlers) health(w http.ResponseWriter, _ *http.Request) {

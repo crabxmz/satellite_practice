@@ -1,10 +1,13 @@
-.PHONY: dev-api dev-web test test-api test-web build docker
+.PHONY: dev-api dev-api-live demo dev-web test test-api test-web build docker
 
 dev-api:          ## run the Go API on :8080 (demo data)
 	cd backend && go run ./cmd/server
 
 dev-api-live:     ## run the Go API with real STRIX TLEs from CelesTrak
 	cd backend && TLE_SOURCE=celestrak go run ./cmd/server
+
+demo:             ## API with a 30x simulation clock and occasional failures, to watch plans execute
+	cd backend && SIM_SPEED=30 SIM_UPLINK_FAIL_RATE=0.1 SIM_PAYLOAD_FAIL_RATE=0.1 go run ./cmd/server
 
 dev-web:          ## run the Vite dev server on :5173 (proxies /api to :8080)
 	cd frontend && npm run dev

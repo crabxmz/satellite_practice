@@ -20,12 +20,53 @@ import (
 
 var now = time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
 
-func newPlanner(t *testing.T) (*usecase.Planner, *controlsystem.Simulated) {
+// env is a planning stack with a controllable clock and simulator.
+type env struct {
+	pl      *usecase.Planner
+	scs     *controlsystem.Simulated
+	outages *repository.Outages
+	sats    *repository.Static
+	clock   time.Time
+}
+
+func newEnv(t *testing.T, uplinkFail, payloadFail float64) *env {
 	t.Helper()
-	clock := func() time.Time { return now }
-	svc := usecase.NewService(repository.NewDemo(), repository.NewDemoStations(), propagator.SGP4{}, usecase.WithClock(clock))
-	scs := controlsystem.NewSimulated(clock)
-	return usecase.NewPlanner(svc, repository.NewDemoTargets(), repository.NewPlans(), scs, domain.DefaultLimits()), scs
+	e := &env{clock: now, outages: repository.NewOutages(), sats: repository.NewDemo()}
+	clock := func() time.Time { return e.clock }
+	svc := usecase.NewService(e.sats, repository.NewDemoStations(), propagator.SGP4{}, usecase.WithClock(clock))
+	e.scs = controlsystem.NewSimulated(controlsystem.Config{Now: clock, UplinkFailRate: uplinkFail, PayloadFailRate: payloadFail, Outages: e.outages})
+	e.pl = usecase.NewPlanner(svc, repository.NewDemoTargets(), repository.NewPlans(), e.scs, e.outages, domain.DefaultLimits())
+	return e
+}
+
+func newPlanner(t *testing.T) (*usecase.Planner, *controlsystem.Simulated) {
+	e := newEnv(t, 0, 0)
+	return e.pl, e.scs
+}
+
+// acceptAll adds proposals to the plan as the given operator.
+func acceptAll(t *testing.T, pl *usecase.Planner, actor string, v usecase.PlanView, props []usecase.Proposal) usecase.PlanView {
+	t.Helper()
+	var items []usecase.NewActivity
+	for _, p := range props {
+		a := p.Activity
+		items = append(items, usecase.NewActivity{Type: a.Type, SatelliteID: a.SatelliteID, StationID: a.StationID, Start: a.Start, End: a.End})
+	}
+	out, err := pl.AddActivities(context.Background(), actor, v.Plan.ID, v.Plan.Version, items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func commanded(acts []domain.Activity) int {
+	n := 0
+	for _, a := range acts {
+		if domain.NeedsCommands(a) {
+			n++
+		}
+	}
+	return n
 }
 
 func codes(v usecase.PlanView) map[string]int {
@@ -91,12 +132,14 @@ func TestFullWorkflow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if errorsIn(view) != 0 || codes(view)["warning:data_not_downlinked"] != 1 {
-		t.Fatalf("after imaging, issues = %v", codes(view))
+	// Without an uplink the commands can never reach the satellite.
+	if c := codes(view); errorsIn(view) != 1 || c["error:no_uplink"] != 1 || c["warning:data_not_downlinked"] != 1 {
+		t.Fatalf("after imaging, issues = %v", c)
 	}
 
-	// 2. Automation proposes downlinks; the operator accepts them.
-	props, err := pl.ProposeDownlinks(ctx, id)
+	// 2. Automation proposes downlinks and the uplinks that carry the
+	// commands; the operator accepts them.
+	props, err := pl.ProposeContacts(ctx, id)
 	if err != nil || len(props) == 0 {
 		t.Fatalf("proposals: %v (%d)", err, len(props))
 	}
@@ -125,7 +168,7 @@ func TestFullWorkflow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if view.Plan.Status != domain.PlanApproved || len(view.Plan.Commands) != 6*len(view.Plan.Activities) {
+	if view.Plan.Status != domain.PlanApproved || len(view.Plan.Commands) != 6*commanded(view.Plan.Activities) {
 		t.Fatalf("approved plan: status %s, %d commands", view.Plan.Status, len(view.Plan.Commands))
 	}
 

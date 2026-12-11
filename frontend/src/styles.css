@@ -252,6 +252,7 @@ h2 { font-size: 12px; letter-spacing: 0.06em; text-transform: uppercase; color: 
 .contact-label { fill: #9fb3cf; font-size: 8px; font-family: var(--mono); pointer-events: none; }
 .opp-highlight { fill: rgba(167, 139, 250, 0.16); stroke: #a78bfa; stroke-dasharray: 4 3; }
 .proposal-bar { stroke: #38bdf8; stroke-dasharray: 4 2; stroke-width: 1.2; }
+.proposal-bar.uplink { stroke: #a78bfa; }
 .activity-bar { stroke: rgba(0, 0, 0, 0.35); stroke-width: 1; outline: none; }
 .activity-bar.editable { cursor: grab; }
 .activity-bar.dragging { cursor: grabbing; opacity: 0.85; }
@@ -358,3 +359,68 @@ h2 { font-size: 12px; letter-spacing: 0.06em; text-transform: uppercase; color: 
   .plan-bottom { grid-template-columns: 1fr; }
   .plan-ws { grid-template-columns: 1fr; }
 }
+
+/* ---------------------------------------------------------------- uplinks, locks, execution states */
+.key.uplink { background: #a78bfa; }
+.type-badge.uplink { background: #a78bfa; }
+.activity-bar.locked { opacity: 0.55; cursor: not-allowed; }
+.activity-bar.st-completed { opacity: 0.45; }
+.activity-bar.st-failed { fill: #ef4444; stroke: #fecaca; stroke-width: 2; }
+.activity-bar.st-missed { fill: #475569; stroke: #ef4444; stroke-width: 2; stroke-dasharray: 3 2; }
+.activity-bar.st-cancelled { fill: #334155; opacity: 0.5; }
+.activity-bar.st-in_progress { stroke: #ffffff; stroke-width: 2; animation: pulse 1.2s ease-in-out infinite; }
+@keyframes pulse { 50% { stroke-opacity: 0.2; } }
+.state-glyph { font-size: 11px; font-weight: 700; fill: var(--muted); }
+.state-glyph.completed { fill: var(--ok); }
+.state-glyph.failed, .state-glyph.missed { fill: var(--bad); }
+.state-glyph.on_board { fill: #a78bfa; font-size: 8px; }
+.state-glyph.in_progress { fill: #fff; }
+.lock-badge { font-size: 10.5px; color: #cbd5e1; background: #1e293b; border: 1px solid #334155; border-radius: 4px; padding: 1px 6px; }
+.sim-badge { font-size: 11px; font-weight: 700; color: #0b1220; background: #fbbf24; border-radius: 4px; padding: 3px 7px; letter-spacing: 0.04em; }
+
+.chip.state.completed { color: var(--ok); border-color: rgba(52, 211, 153, 0.4); }
+.chip.state.in_progress, .chip.state.on_board { color: #c4b5fd; border-color: rgba(167, 139, 250, 0.45); }
+.chip.state.failed, .chip.state.missed { color: var(--bad); border-color: rgba(248, 113, 113, 0.5); }
+
+/* ---------------------------------------------------------------- operations sidebar */
+.attention h2, .sim-controls h2 { margin-bottom: 8px; }
+.attention-list { list-style: none; margin: 0 0 10px; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.attention-list li { background: var(--panel); border: 1px solid var(--border); border-left: 3px solid; border-radius: 8px; padding: 8px 10px; font-size: 12.5px; }
+.attention-list li.error { border-left-color: var(--bad); }
+.attention-list li.warning { border-left-color: var(--warn); }
+.attention-list p { margin: 4px 0 6px; line-height: 1.4; }
+.att-head { display: flex; gap: 8px; align-items: center; }
+.att-head .sev { font-weight: 700; }
+.attention-list li.error .sev { color: var(--bad); }
+.attention-list li.warning .sev { color: var(--warn); }
+.att-head code { font-size: 10.5px; color: var(--muted); }
+.att-ids { display: flex; flex-wrap: wrap; gap: 4px; }
+.id-chip { font: inherit; font-family: var(--mono); font-size: 10.5px; color: #a5f3fc; background: #0b1323; border: 1px solid var(--border); border-radius: 4px; padding: 1px 6px; cursor: pointer; }
+.btn.wide { width: 100%; padding: 8px; }
+.sim-controls { background: var(--panel); border: 1px dashed #4b5563; border-radius: 8px; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
+.sim-controls h3 { font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); margin: 6px 0 0; font-weight: 600; }
+.sim-controls .hint { margin: 0; }
+.form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.form-grid select, .form-grid input {
+  font: inherit; font-size: 12px; color: var(--text); background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px; padding: 4px 6px; min-width: 0;
+}
+.form-grid .inline { display: flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); }
+.form-grid .inline input { width: 70px; }
+.outage-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; font-size: 11.5px; }
+.outage-list li { display: flex; justify-content: space-between; align-items: center; gap: 6px; color: #fca5a5; }
+
+/* ---------------------------------------------------------------- event log */
+.event-log .toggle { font-size: 11.5px; color: var(--muted); display: inline-flex; gap: 6px; align-items: center; margin-bottom: 6px; }
+.event-log .table-scroll { max-height: 300px; overflow: auto; }
+.audit-table.events tr.error td { color: #fca5a5; }
+.audit-table.events tr.warning td { color: #fde68a; }
+button.link { font: inherit; color: inherit; background: none; border: none; padding: 0; cursor: pointer; text-align: left; }
+button.link:hover { text-decoration: underline; }
+.batch-state { font-size: 10.5px; font-weight: 700; text-transform: uppercase; padding: 1px 6px; border-radius: 4px; }
+.batch-state.scheduled { background: #1e293b; color: #94a3b8; }
+.batch-state.on_board { background: #0c3a2c; color: #6ee7b7; }
+.batch-state.failed { background: #4c1d1d; color: #fca5a5; }
+.batch-state.cancelled { background: #262a33; color: #94a3b8; }
+.batch-detail { font-size: 10.5px; color: #fca5a5; white-space: normal; margin-top: 2px; }
+.wide-table { overflow-x: auto; }
+.cmd-table.batches td, .cmd-table.batches th { padding: 3px 5px; }

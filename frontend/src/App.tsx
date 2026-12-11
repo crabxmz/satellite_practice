@@ -13,6 +13,8 @@ import { splitAntimeridian, type LonLat } from "./lib/geo";
 import { utcDateTime, utcTime } from "./lib/format";
 import { PlanWorkspace } from "./planning/PlanWorkspace";
 import { useOperator } from "./hooks/useOperator";
+import { clockSpeed, simNowMs, syncClock } from "./lib/clock";
+import { OperationsView } from "./operations/OperationsView";
 
 const POSITION_POLL_MS = 5_000;
 const PLAN_POLL_MS = 60_000;
@@ -24,13 +26,23 @@ const PLAN_HOURS = 13;
 export default function App() {
   const now = useNow(1000);
   const [selectedId, setSelectedId] = useState<number>();
-  const [tab, setTab] = useState<"monitor" | "plan">("monitor");
+  const [tab, setTab] = useState<"monitor" | "plan" | "ops">("monitor");
   const [operator, setOperator] = useOperator();
+  const [focusPlanId, setFocusPlanId] = useState<string>();
+  const [speed, setSpeed] = useState(1);
+
+  // Keep every view on the server's (possibly accelerated) clock.
+  useEffect(() => {
+    const sync = () => syncClock(() => api.clock()).then(() => setSpeed(clockSpeed()));
+    void sync();
+    const id = setInterval(sync, 60_000);
+    return () => clearInterval(id);
+  }, []);
 
   const fleet = usePolling((signal) => api.satellites(signal), POSITION_POLL_MS);
   const stations = usePolling((signal) => api.groundStations(signal), 10 * PLAN_POLL_MS);
   const passes = usePolling(
-    (signal) => api.passes({ start: new Date(Date.now() - PLAN_PAST_H * 3600_000), durationHours: PLAN_HOURS }, signal),
+    (signal) => api.passes({ start: new Date(simNowMs() - PLAN_PAST_H * 3600_000), durationHours: PLAN_HOURS }, signal),
     PLAN_POLL_MS,
   );
 
@@ -44,7 +56,7 @@ export default function App() {
         satellites.map((s) =>
           api.groundTrack(
             s.noradId,
-            { start: new Date(Date.now() - TRACK_PAST_MIN * 60_000), durationMin: TRACK_PAST_MIN + TRACK_FUTURE_MIN, stepSec: 30 },
+            { start: new Date(simNowMs() - TRACK_PAST_MIN * 60_000), durationMin: TRACK_PAST_MIN + TRACK_FUTURE_MIN, stepSec: 30 },
             signal,
           ),
         ),
@@ -95,6 +107,9 @@ export default function App() {
             <button type="button" aria-current={tab === "plan" ? "page" : undefined} onClick={() => setTab("plan")}>
               Planning
             </button>
+            <button type="button" aria-current={tab === "ops" ? "page" : undefined} onClick={() => setTab("ops")}>
+              Operations
+            </button>
           </nav>
         </div>
         <div className="topbar-right">
@@ -116,6 +131,11 @@ export default function App() {
           <span className={`status ${error ? "bad" : fleet.data ? "ok" : ""}`} role="status">
             {error ? `API error: ${error.message}` : fleet.updatedAt ? `Live · updated ${utcTime(fleet.updatedAt)}Z` : "Connecting…"}
           </span>
+          {speed !== 1 && (
+            <span className="sim-badge" title="Simulation clock: time runs faster than real time">
+              SIM ×{speed}
+            </span>
+          )}
           <span className="clock" aria-label="UTC time">
             {utcTime(now)} <small>UTC</small>
           </span>
@@ -123,7 +143,16 @@ export default function App() {
       </header>
 
       {tab === "plan" ? (
-        <PlanWorkspace operator={operator} now={now} />
+        <PlanWorkspace operator={operator} now={now} focusPlanId={focusPlanId} />
+      ) : tab === "ops" ? (
+        <OperationsView
+          operator={operator}
+          now={now}
+          onOpenPlan={(id) => {
+            setFocusPlanId(id);
+            setTab("plan");
+          }}
+        />
       ) : (
       <>
       <aside className="sidebar">

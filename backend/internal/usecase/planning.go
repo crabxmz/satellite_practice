@@ -32,10 +32,38 @@ type TargetRepository interface {
 	Get(ctx context.Context, id string) (domain.Target, error)
 }
 
-// ControlSystem is the satellite control system that accepts approved
-// command sequences for uplink.
+// RegistrationRequest is what the planning subsystem hands to the satellite
+// control system: the frozen commands, the uplink passes that carry them,
+// and, for a revision, which registration it replaces and which of that
+// registration's activities are already committed and must be kept.
+type RegistrationRequest struct {
+	PlanID         string
+	Commands       []domain.Command
+	Checksum       string
+	Uplinks        []domain.UplinkBatch
+	Replaces       string
+	KeepActivities []string
+}
+
+// ControlSystem is the satellite control system. It accepts command
+// sequences, uplinks them in the scheduled passes and reports what the
+// spacecraft acknowledged and executed.
 type ControlSystem interface {
-	Register(ctx context.Context, planID string, cmds []domain.Command, checksum string) (registrationID string, err error)
+	Register(ctx context.Context, req RegistrationRequest) (registrationID string, err error)
+	Status(ctx context.Context, registrationID string) (domain.ExecutionStatus, error)
+}
+
+// OutageRepository stores ground station unavailability.
+type OutageRepository interface {
+	List(ctx context.Context) ([]domain.Outage, error)
+	Add(ctx context.Context, o domain.Outage) (domain.Outage, error)
+	Remove(ctx context.Context, id string) error
+}
+
+// ElementsWriter is implemented by satellite repositories that accept new
+// orbital elements (an orbit determination update).
+type ElementsWriter interface {
+	UpdateElements(ctx context.Context, sat domain.Satellite) error
 }
 
 // Planner implements the operation planning use cases.
@@ -44,13 +72,14 @@ type Planner struct {
 	targets TargetRepository
 	plans   PlanRepository
 	control ControlSystem
+	outages OutageRepository
 	limits  domain.SpacecraftLimits
 	newID   func() string
 }
 
 // NewPlanner builds the planning service on top of the tracking service.
-func NewPlanner(svc *Service, targets TargetRepository, plans PlanRepository, control ControlSystem, limits domain.SpacecraftLimits) *Planner {
-	return &Planner{Service: svc, targets: targets, plans: plans, control: control, limits: limits, newID: randomID}
+func NewPlanner(svc *Service, targets TargetRepository, plans PlanRepository, control ControlSystem, outages OutageRepository, limits domain.SpacecraftLimits) *Planner {
+	return &Planner{Service: svc, targets: targets, plans: plans, control: control, outages: outages, limits: limits, newID: randomID}
 }
 
 func randomID() string {
@@ -290,6 +319,9 @@ func (p *Planner) validationInput(ctx context.Context, plan domain.Plan) (domain
 	if in.Contacts, err = p.PredictPasses(ctx, PassRequest{Start: plan.Start, Duration: plan.End.Sub(plan.Start)}); err != nil {
 		return in, err
 	}
+	if in.Outages, err = p.outages.List(ctx); err != nil {
+		return in, err
+	}
 
 	// Incidence over each acquisition, sampled every 5 s.
 	orbits := map[int]Orbit{}
@@ -394,13 +426,13 @@ func (p *Planner) AddActivities(ctx context.Context, actor, planID string, versi
 			if a.Mode != domain.ModeStripmap && a.Mode != domain.ModeSpotlight {
 				return PlanView{}, invalid("activity %d: unknown imaging mode %q", i, n.Mode)
 			}
-		case domain.ActivityDownlink:
+		case domain.ActivityDownlink, domain.ActivityUplink:
 			if n.StationID == "" {
-				return PlanView{}, invalid("activity %d: downlink needs a station", i)
+				return PlanView{}, invalid("activity %d: %s needs a station", i, n.Type)
 			}
 			a.StationID = n.StationID
 		default:
-			return PlanView{}, invalid("activity %d: type must be imaging or downlink", i)
+			return PlanView{}, invalid("activity %d: type must be imaging, downlink or uplink", i)
 		}
 		if !a.End.After(a.Start) {
 			return PlanView{}, invalid("activity %d: end must be after start", i)
@@ -428,6 +460,9 @@ func (p *Planner) MoveActivity(ctx context.Context, actor, planID string, versio
 		if !ok {
 			return "", "", fmt.Errorf("activity %s: %w", activityID, domain.ErrNotFound)
 		}
+		if a.Locked {
+			return "", "", fmt.Errorf("%w: activity %s is already committed on board", domain.ErrInvalidState, a.ID)
+		}
 		detail := fmt.Sprintf("%s %s: %s–%s → %s–%s", a.ID, a.Type,
 			a.Start.Format("15:04:05"), a.End.Format("15:04:05"), start.Format("15:04:05"), end.Format("15:04:05"))
 		a.Start, a.End = start, end
@@ -446,6 +481,9 @@ func (p *Planner) DeleteActivity(ctx context.Context, actor, planID string, vers
 			return "", "", fmt.Errorf("activity %s: %w", activityID, domain.ErrNotFound)
 		}
 		removed := plan.Activities[i]
+		if removed.Locked {
+			return "", "", fmt.Errorf("%w: activity %s is already committed on board", domain.ErrInvalidState, removed.ID)
+		}
 		plan.Activities = slices.Delete(plan.Activities, i, i+1)
 		return "activity_deleted", describe([]domain.Activity{removed}), nil
 	})
@@ -475,7 +513,7 @@ func describe(acts []domain.Activity) string {
 	parts := make([]string, len(acts))
 	for i, a := range acts {
 		what := a.TargetID
-		if a.Type == domain.ActivityDownlink {
+		if a.IsGroundContact() {
 			what = a.StationID
 		}
 		parts[i] = fmt.Sprintf("%s %s sat %d %s %s", a.ID, a.Type, a.SatelliteID, what, a.Start.Format("15:04:05Z"))
@@ -500,11 +538,17 @@ type Proposal struct {
 	Reason   string
 }
 
-// ProposeDownlinks schedules downlinks so that recorded data reaches the
-// ground. It walks contact windows in time order. For each satellite with
-// data on board it books the next free antenna for just long enough to
-// empty the recorder, avoiding antenna conflicts and slew violations.
-func (p *Planner) ProposeDownlinks(ctx context.Context, planID string) ([]Proposal, error) {
+// ProposeContacts books the ground contacts a plan needs and returns them
+// as proposals (nothing is applied):
+//
+//  1. Downlinks. In contact order, each satellite with data on board gets
+//     the next free antenna for just long enough to empty its recorder.
+//  2. Uplinks. Every activity whose commands no uplink delivers in time gets
+//     the latest feasible commanding pass before its deadline, so the batch
+//     is as fresh as possible.
+//
+// Both steps avoid slew conflicts, antenna conflicts and station outages.
+func (p *Planner) ProposeContacts(ctx context.Context, planID string) ([]Proposal, error) {
 	plan, err := p.plans.Get(ctx, planID)
 	if err != nil {
 		return nil, err
@@ -521,7 +565,13 @@ func (p *Planner) ProposeDownlinks(ctx context.Context, planID string) ([]Propos
 	const edge = 30 * time.Second // keep away from the elevation mask where the link is weakest
 
 	work := plan.Clone()
+	add := func(a domain.Activity) {
+		work.Activities = append(work.Activities, a)
+		work.SortActivities()
+	}
 	var proposals []Proposal
+
+	// 1. Downlinks.
 	for _, c := range in.Contacts {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -538,25 +588,89 @@ func (p *Planner) ProposeDownlinks(ctx context.Context, planID string) ([]Propos
 		need := time.Duration((stored/lim.DownlinkRateMBps)*float64(time.Second)) + 20*time.Second
 		end = minTime(end, start.Add(max(need, lim.MinDownlink)))
 		cand := domain.Activity{ID: p.newID(), Type: domain.ActivityDownlink, SatelliteID: c.SatelliteID, StationID: c.StationID, Start: start, End: end.Truncate(time.Second)}
-		if conflicts(work.Activities, cand, lim.SlewMargin) {
+		if conflicts(work.Activities, cand, lim.SlewMargin, in.Outages) {
 			continue
 		}
-		work.Activities = append(work.Activities, cand)
-		work.SortActivities()
+		add(cand)
 		proposals = append(proposals, Proposal{
 			Activity: cand,
 			Reason:   fmt.Sprintf("drains %.1f GB from %s via %s (max el %.0f°)", min(stored, lim.DownlinkRateMBps*cand.Duration().Seconds())/1000, c.SatelliteName, c.StationName, c.MaxElevationDeg),
 		})
 	}
+
+	// 2. Uplinks.
+	uplinkLen := lim.MinUplink + 30*time.Second
+	impossible := map[string]bool{}
+	for guard := 0; guard < 500; guard++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		var target *domain.Activity
+		for _, a := range domain.UncoveredActivities(work.Activities, lim.UplinkMargin) {
+			if !impossible[a.ID] {
+				a := a
+				target = &a
+				break
+			}
+		}
+		if target == nil {
+			break
+		}
+		deadline := domain.FirstCommandTime(*target).Add(-lim.UplinkMargin)
+		var chosen *domain.Activity
+		var via domain.Pass
+		// Latest contact first: the freshest batch that still makes the deadline.
+		for i := len(in.Contacts) - 1; i >= 0; i-- {
+			c := in.Contacts[i]
+			if c.SatelliteID != target.SatelliteID {
+				continue
+			}
+			lo, hi := c.AOS.Add(edge), minTime(c.LOS.Add(-edge), deadline)
+			if lo.Before(earliest) {
+				lo = earliest
+			}
+			if hi.Sub(lo) < uplinkLen {
+				continue
+			}
+			cand := domain.Activity{ID: p.newID(), Type: domain.ActivityUplink, SatelliteID: c.SatelliteID, StationID: c.StationID,
+				Start: hi.Add(-uplinkLen).Truncate(time.Second), End: hi.Truncate(time.Second)}
+			if conflicts(work.Activities, cand, lim.SlewMargin, in.Outages) {
+				continue
+			}
+			chosen, via = &cand, c
+			break
+		}
+		if chosen == nil {
+			impossible[target.ID] = true
+			continue
+		}
+		add(*chosen)
+		n := 0
+		for _, a := range work.Activities {
+			if domain.NeedsCommands(a) && domain.CarryingUplink(work.Activities, a, lim.UplinkMargin) == chosen.ID {
+				n++
+			}
+		}
+		proposals = append(proposals, Proposal{
+			Activity: *chosen,
+			Reason: fmt.Sprintf("commands %d activit%s on %s via %s; must be on board by %s", n, map[bool]string{true: "y", false: "ies"}[n == 1],
+				via.SatelliteName, via.StationName, deadline.Format("15:04:05Z")),
+		})
+	}
 	return proposals, nil
 }
 
-func conflicts(acts []domain.Activity, cand domain.Activity, slew time.Duration) bool {
+func conflicts(acts []domain.Activity, cand domain.Activity, slew time.Duration, outages []domain.Outage) bool {
 	for _, a := range acts {
-		if a.SatelliteID == cand.SatelliteID && a.Overlaps(cand, slew) {
+		if a.SatelliteID == cand.SatelliteID && !domain.CanShareTime(a, cand) && a.Overlaps(cand, slew) {
 			return true
 		}
-		if a.Type == domain.ActivityDownlink && a.StationID == cand.StationID && a.Overlaps(cand, 0) {
+		if a.IsGroundContact() && a.StationID == cand.StationID && a.SatelliteID != cand.SatelliteID && a.Overlaps(cand, 0) {
+			return true
+		}
+	}
+	for _, o := range outages {
+		if o.Covers(cand.StationID, cand.Start, cand.End) {
 			return true
 		}
 	}
@@ -643,7 +757,18 @@ func (p *Planner) Register(ctx context.Context, actor, planID string, version in
 	if domain.Checksum(plan.Commands) != plan.CommandChecksum {
 		return PlanView{}, errors.New("command checksum mismatch; refusing to register")
 	}
-	regID, err := p.control.Register(ctx, plan.ID, plan.Commands, plan.CommandChecksum)
+	req := RegistrationRequest{PlanID: plan.ID, Commands: plan.Commands, Checksum: plan.CommandChecksum, Uplinks: domain.Batches(plan, plan.Commands)}
+	if plan.ParentID != "" {
+		if parent, err := p.plans.Get(ctx, plan.ParentID); err == nil && parent.RegistrationID != "" && parent.Status != domain.PlanSuperseded {
+			req.Replaces = parent.RegistrationID
+			for _, a := range plan.Activities {
+				if a.Locked {
+					req.KeepActivities = append(req.KeepActivities, a.ID)
+				}
+			}
+		}
+	}
+	regID, err := p.control.Register(ctx, req)
 	if err != nil {
 		return PlanView{}, fmt.Errorf("control system rejected the sequence: %w", err)
 	}
@@ -680,12 +805,23 @@ func (p *Planner) Revise(ctx context.Context, actor, planID string) (PlanView, e
 		return PlanView{}, fmt.Errorf("%w: only approved or registered plans can be revised (plan is %s)", domain.ErrInvalidState, src.Status)
 	}
 	now := p.now().UTC()
+	acts, locked, dropped, err := p.rollForward(ctx, src, now)
+	if err != nil {
+		return PlanView{}, err
+	}
+	detail := fmt.Sprintf("revision %d of %s", src.Revision+1, src.ID)
+	if locked > 0 || len(dropped) > 0 {
+		detail += fmt.Sprintf("; %d committed activit(ies) locked", locked)
+	}
+	if len(dropped) > 0 {
+		detail += "; dropped (did not happen): " + strings.Join(dropped, ", ")
+	}
 	rev := domain.Plan{
 		Name: src.Name, ParentID: src.ID, Revision: src.Revision + 1,
 		Start: src.Start, End: src.End, Status: domain.PlanDraft, Version: 1,
-		Activities: slices.Clone(src.Activities),
+		Activities: acts,
 		CreatedBy:  actor, CreatedAt: now, UpdatedBy: actor, UpdatedAt: now, Contributors: []string{actor},
-		Audit: []domain.AuditEntry{{Time: now, Actor: actor, Action: "created", Detail: fmt.Sprintf("revision %d of %s", src.Revision+1, src.ID), Version: 1}},
+		Audit: []domain.AuditEntry{{Time: now, Actor: actor, Action: "created", Detail: detail, Version: 1}},
 	}
 	created, err := p.plans.Create(ctx, rev)
 	if err != nil {

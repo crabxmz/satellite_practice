@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { simNow } from "../lib/clock";
 
 export interface PollState<T> {
   data: T | undefined;
@@ -31,7 +32,7 @@ export function usePolling<T>(
       controller = new AbortController();
       try {
         const data = await fetcherRef.current(controller.signal);
-        if (!cancelled) setState({ data, error: undefined, loading: false, updatedAt: new Date() });
+        if (!cancelled) setState({ data, error: undefined, loading: false, updatedAt: simNow() });
       } catch (err) {
         if (cancelled || (err as Error).name === "AbortError") return;
         setState((s) => ({ ...s, error: err as Error, loading: false }));
@@ -52,11 +53,11 @@ export function usePolling<T>(
   return state;
 }
 
-/** Re-renders every `ms` and returns the current time. Drives the clock and countdowns. */
+/** Re-renders every `ms` and returns the current (simulation-aware) time. Drives the clock and countdowns. */
 export function useNow(ms = 1000): Date {
-  const [now, setNow] = useState(() => new Date());
+  const [now, setNow] = useState(simNow);
   useEffect(() => {
-    const id = setInterval(() => setNow(new Date()), ms);
+    const id = setInterval(() => setNow(simNow()), ms);
     return () => clearInterval(id);
   }, [ms]);
   return now;

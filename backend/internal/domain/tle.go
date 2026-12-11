@@ -174,3 +174,27 @@ func parseEpoch(s string) (time.Time, error) {
 	start := time.Date(year, 1, 1, 0, 0, 0, 0, time.UTC)
 	return start.Add(time.Duration((doy - 1) * float64(24*time.Hour))).Round(time.Millisecond), nil
 }
+
+// ShiftAlongTrack returns the satellite with new elements that place it
+// shiftSec seconds further along its orbit (negative: behind). This is how a
+// fresh orbit determination typically differs from older elements: mostly
+// along-track timing, which moves every contact and access window by the
+// same amount. Used to simulate an orbit update in training scenarios.
+func ShiftAlongTrack(sat Satellite, shiftSec float64) (Satellite, error) {
+	l2 := sat.TLE.Line2
+	if len(l2) != tleLineLength {
+		return Satellite{}, fmt.Errorf("%w: line 2 length", ErrInvalidTLE)
+	}
+	m, err := strconv.ParseFloat(strings.TrimSpace(l2[43:51]), 64)
+	if err != nil {
+		return Satellite{}, fmt.Errorf("%w: mean anomaly", ErrInvalidTLE)
+	}
+	degPerSec := sat.MeanMotionRevPerDay * 360 / 86400
+	m = math.Mod(m+degPerSec*shiftSec, 360)
+	if m < 0 {
+		m += 360
+	}
+	line := l2[:43] + fmt.Sprintf("%8.4f", m) + l2[51:68]
+	line += strconv.Itoa(TLEChecksum(line + "0"))
+	return ParseTLE(sat.Name, sat.TLE.Line1, line)
+}

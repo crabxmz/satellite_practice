@@ -25,6 +25,8 @@ func fixture() ValidationInput {
 		Stations: map[string]GroundStation{"svb": {ID: "svb", Name: "Svalbard"}, "tky": {ID: "tky", Name: "Tokyo"}},
 		Targets:  map[string]Target{"T1": {ID: "T1", Name: "Tokyo Bay", Location: Geodetic{LatDeg: 35.6, LonDeg: 139.8}}},
 		Contacts: []Pass{
+			{SatelliteID: 1, StationID: "tky", AOS: at(10), LOS: at(18)},
+			{SatelliteID: 2, StationID: "tky", AOS: at(12), LOS: at(20)},
 			{SatelliteID: 1, StationID: "svb", AOS: at(60), LOS: at(70)},
 			{SatelliteID: 2, StationID: "svb", AOS: at(62), LOS: at(72)},
 			{SatelliteID: 1, StationID: "tky", AOS: at(200), LOS: at(208)},
@@ -47,6 +49,10 @@ func downlink(id string, sat int, station string, startMin, endMin float64) Acti
 	return Activity{ID: id, Type: ActivityDownlink, SatelliteID: sat, StationID: station, Start: at(startMin), End: at(endMin)}
 }
 
+func uplink(id string, sat int, station string, startMin, endMin float64) Activity {
+	return Activity{ID: id, Type: ActivityUplink, SatelliteID: sat, StationID: station, Start: at(startMin), End: at(endMin)}
+}
+
 var good = IncidenceRange{MinDeg: 25, MaxDeg: 32, Visible: true}
 
 func codes(r ValidationReport) []string {
@@ -60,6 +66,7 @@ func codes(r ValidationReport) []string {
 func TestValidPlanHasNoIssues(t *testing.T) {
 	in := fixture()
 	in.Plan.Activities = []Activity{
+		uplink("U", 1, "tky", 12, 14),
 		imaging("A", 1, 30, 30, good, &in),
 		downlink("B", 1, "svb", 61, 69),
 	}
@@ -285,5 +292,116 @@ func TestDiffActivities(t *testing.T) {
 		if c.ActivityID == "B" && !slices.Equal(c.Fields, []string{"start", "end"}) {
 			t.Errorf("modified fields = %v", c.Fields)
 		}
+	}
+}
+
+func TestUplinkRules(t *testing.T) {
+	t.Run("commands need an uplink that ends in time", func(t *testing.T) {
+		in := fixture()
+		in.Plan.Activities = []Activity{uplink("U", 1, "tky", 12, 14), imaging("I", 1, 15, 30, good, &in)}
+		// First command at 14:10, deadline 12:10, but the uplink ends at 14:00.
+		got := codes(Validate(in))
+		if !slices.Contains(got, "error:no_uplink") || !slices.Contains(got, "warning:empty_uplink") {
+			t.Errorf("issues = %v", got)
+		}
+	})
+	t.Run("uplink and downlink may share a pass at the same station", func(t *testing.T) {
+		in := fixture()
+		in.Plan.Activities = []Activity{
+			uplink("U0", 1, "tky", 10.5, 12.5),
+			imaging("I", 1, 30, 30, good, &in),
+			downlink("D", 1, "svb", 61, 69),
+			uplink("U1", 1, "svb", 62, 64), // same pass as D: allowed
+			imaging("J", 1, 120, 20, good, &in),
+		}
+		if got := Validate(in); got.Count(SeverityError) != 0 {
+			t.Errorf("issues = %v", got)
+		}
+	})
+	t.Run("antenna conflict applies to uplinks of different satellites", func(t *testing.T) {
+		in := fixture()
+		in.Plan.Activities = []Activity{uplink("U1", 1, "tky", 12, 14), uplink("U2", 2, "tky", 13, 15)}
+		if got := codes(Validate(in)); !slices.Contains(got, "error:antenna_conflict") {
+			t.Errorf("issues = %v", got)
+		}
+	})
+	t.Run("short uplink", func(t *testing.T) {
+		in := fixture()
+		in.Plan.Activities = []Activity{uplink("U", 1, "tky", 12, 12.5)}
+		if got := codes(Validate(in)); !slices.Contains(got, "error:short_uplink") {
+			t.Errorf("issues = %v", got)
+		}
+	})
+	t.Run("station outage", func(t *testing.T) {
+		in := fixture()
+		in.Outages = []Outage{{StationID: "tky", From: at(0), To: at(60), Reason: "antenna maintenance"}}
+		in.Plan.Activities = []Activity{uplink("U", 1, "tky", 12, 14), imaging("I", 1, 30, 30, good, &in)}
+		if got := codes(Validate(in)); !slices.Contains(got, "error:station_outage") {
+			t.Errorf("issues = %v", got)
+		}
+	})
+	t.Run("a committed contact in an outage is a warning, not an error", func(t *testing.T) {
+		in := fixture()
+		in.Outages = []Outage{{StationID: "svb", From: at(55), To: at(80), Reason: "storm"}}
+		d := downlink("D", 1, "svb", 61, 69)
+		d.Locked = true
+		in.Plan.Activities = []Activity{d}
+		got := codes(Validate(in))
+		if !slices.Contains(got, "warning:committed_contact_at_risk") || slices.Contains(got, "error:station_outage") {
+			t.Errorf("issues = %v", got)
+		}
+	})
+	t.Run("locked activities need no new uplink and ignore lead time", func(t *testing.T) {
+		in := fixture()
+		in.Now = at(29)
+		a := imaging("I", 1, 30, 30, good, &in)
+		a.Locked = true
+		in.Plan.Activities = []Activity{a}
+		if got := Validate(in); got.Count(SeverityError) != 0 {
+			t.Errorf("issues = %v", got)
+		}
+	})
+	t.Run("frozen plans are not judged on lead time", func(t *testing.T) {
+		in := fixture()
+		in.Now = at(29)
+		in.Plan.Status = PlanRegistered
+		in.Plan.Activities = []Activity{uplink("U", 1, "tky", 12, 14), imaging("I", 1, 30, 30, good, &in)}
+		if got := codes(Validate(in)); slices.Contains(got, "error:too_late_to_command") {
+			t.Errorf("issues = %v", got)
+		}
+	})
+}
+
+func TestCommandsAreAssignedToTheLatestUplink(t *testing.T) {
+	in := fixture()
+	p := in.Plan
+	p.Activities = []Activity{
+		uplink("U1", 1, "tky", 10.5, 12.5),
+		imaging("I", 1, 30, 30, good, &in),
+		uplink("U2", 1, "svb", 60, 62),
+		downlink("D", 1, "svb", 61, 69), // first command 60:10, before U2 ends → carried by U1
+		imaging("J", 1, 120, 20, good, &in),
+	}
+	locked := imaging("L", 1, 5, 20, good, &in)
+	locked.Locked = true
+	p.Activities = append(p.Activities, locked)
+
+	cmds, _ := GenerateCommands(p, in.Targets, in.Stations, in.Limits)
+	by := map[string]string{}
+	for _, c := range cmds {
+		by[c.ActivityID] = c.UplinkID
+	}
+	want := map[string]string{"I": "U1", "D": "U1", "J": "U2"}
+	for id, u := range want {
+		if by[id] != u {
+			t.Errorf("%s carried by %q, want %q", id, by[id], u)
+		}
+	}
+	if _, ok := by["L"]; ok {
+		t.Error("locked activity must not be commanded again")
+	}
+	batches := Batches(p, cmds)
+	if len(batches) != 2 || batches[0].UplinkID != "U1" || batches[0].Commands != 12 || batches[1].Commands != 6 {
+		t.Errorf("batches = %+v", batches)
 	}
 }

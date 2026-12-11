@@ -76,18 +76,18 @@ describe("PlanWorkspace", () => {
     await waitFor(() => expect(screen.getByText(new RegExp(`v${plan.version + 1}`))).toBeInTheDocument());
   });
 
-  it("shows proposed downlinks for review and accepts them in one versioned edit", async () => {
+  it("shows proposed contacts for review and accepts them in one versioned edit", async () => {
     const plan = makePlan();
     const proposal = { activity: { id: "tmp", type: "downlink", satelliteId: 99001, stationId: "svb", start: "2026-12-10T10:30:30Z", end: "2026-12-10T10:32:00Z" }, reason: "drains 6.0 GB" };
     const calls = fakeApi(plan, {
-      [`POST /api/v1/plans/${plan.id}/proposals/downlinks`]: () => json([proposal]),
+      [`POST /api/v1/plans/${plan.id}/proposals/contacts`]: () => json([proposal]),
       [`POST /api/v1/plans/${plan.id}/activities`]: () => json({ ...plan, version: plan.version + 1 }),
     });
     render(<PlanWorkspace operator="alice" now={new Date("2026-12-10T08:00:00Z")} />);
-    await userEvent.click(await screen.findByRole("button", { name: /Auto-schedule downlinks/ }));
-    expect(await screen.findByText(/1 downlink\(s\) proposed/)).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Accept 1 downlinks" }));
-    await screen.findByText(/Accepted 1 downlink/);
+    await userEvent.click(await screen.findByRole("button", { name: /Auto-schedule contacts/ }));
+    expect(await screen.findByText(/0 uplink\(s\) and 1 downlink\(s\) proposed/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Accept 1 contacts" }));
+    await screen.findByText(/Accepted 1 contact/);
     const add = calls.find((c) => c.method === "POST" && c.url.endsWith("/activities"))!;
     expect(add.body).toEqual({ version: plan.version, activities: [{ type: "downlink", satelliteId: 99001, stationId: "svb", start: proposal.activity.start, end: proposal.activity.end }] });
   });

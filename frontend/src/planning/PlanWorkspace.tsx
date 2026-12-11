@@ -5,24 +5,27 @@ import type { Activity, Change, CommandSequence, NewActivity, Opportunity, PlanV
 import { usePolling } from "../hooks/usePolling";
 import { satelliteColor, type RGB } from "../lib/colors";
 import { utcDateTime } from "../lib/format";
+import { simNowMs } from "../lib/clock";
 import { Inspector } from "./Inspector";
 import { OrderPanel } from "./OrderPanel";
 import { CommandTable, HistoryPanel, IssuesPanel, StorageChart } from "./Panels";
 import { PlanTimeline, type Highlight, type TimelineSatellite } from "./PlanTimeline";
 import { planActions, plannedOrders, severityByActivity } from "./rules";
+import { useTimelineView, ZoomControls } from "./useTimelineView";
 
 type Tab = "issues" | "commands" | "storage" | "history";
 type Notice = { kind: "ok" | "error" | "info"; text: string };
 
 const REFRESH_MS = 15_000;
-const SPANS_H = [1, 3, 6, 12, 24];
 
 interface Props {
   operator: string;
   now: Date;
+  /** Opens this plan, e.g. a recovery revision created from the Operations view. */
+  focusPlanId?: string;
 }
 
-export function PlanWorkspace({ operator, now }: Props) {
+export function PlanWorkspace({ operator, now, focusPlanId }: Props) {
   const plans = usePolling((s) => api.plans(s), REFRESH_MS);
   const targetsQ = usePolling((s) => api.targets(s), 10 * 60_000);
   const stationsQ = usePolling((s) => api.groundStations(s), 10 * 60_000);
@@ -35,7 +38,6 @@ export function PlanWorkspace({ operator, now }: Props) {
   const [tab, setTab] = useState<Tab>("issues");
   const [notice, setNotice] = useState<Notice>();
   const [busy, setBusy] = useState(false);
-  const [view, setView] = useState<[Date, Date]>();
   const [target, setTarget] = useState<string>();
   const [opps, setOpps] = useState<Opportunity[]>();
   const [oppsLoading, setOppsLoading] = useState(false);
@@ -43,6 +45,10 @@ export function PlanWorkspace({ operator, now }: Props) {
   const [commands, setCommands] = useState<CommandSequence>();
   const [diff, setDiff] = useState<Change[]>();
   const [creating, setCreating] = useState(false);
+
+  useEffect(() => {
+    if (focusPlanId) setPlanId(focusPlanId);
+  }, [focusPlanId]);
 
   // Pick a plan once the list arrives: prefer an open draft.
   useEffect(() => {
@@ -75,20 +81,10 @@ export function PlanWorkspace({ operator, now }: Props) {
     setPlan(undefined);
     setSelected(undefined);
     setProposals([]);
-    setView(undefined);
     void load(planId, false);
     const t = setInterval(() => !busyRef.current && void load(planId, true), REFRESH_MS);
     return () => clearInterval(t);
   }, [planId, load]);
-
-  // Default zoom: 6 h starting just before now (or at plan start).
-  useEffect(() => {
-    if (!plan || view) return;
-    const start = Math.max(Date.parse(plan.start), Date.now() - 15 * 60_000);
-    // 3 h keeps 30-second acquisitions wide enough to grab and drag.
-    const s = Math.min(start, Date.parse(plan.end) - 3 * 3600_000);
-    setView([new Date(s), new Date(s + 3 * 3600_000)]);
-  }, [plan, view]);
 
   // Commands and diff follow the plan version.
   const versionKey = plan ? `${plan.id}@${plan.version}` : "";
@@ -107,7 +103,7 @@ export function PlanWorkspace({ operator, now }: Props) {
   useEffect(() => {
     if (!plan || !target) return;
     const ctrl = new AbortController();
-    const start = new Date(Math.max(Date.parse(plan.start), Date.now()));
+    const start = new Date(Math.max(Date.parse(plan.start), simNowMs()));
     const hours = Math.max(1, Math.floor((Date.parse(plan.end) - start.getTime()) / 3600_000));
     setOpps(undefined);
     setOppsLoading(true);
@@ -117,6 +113,8 @@ export function PlanWorkspace({ operator, now }: Props) {
       .finally(() => setOppsLoading(false));
     return () => ctrl.abort();
   }, [plan?.id, target]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const { view, setView, setSpan, pan, reveal, spanHours } = useTimelineView(plan);
 
   // --- derived ---------------------------------------------------------------
   const actions = planActions(plan, operator);
@@ -186,12 +184,13 @@ export function PlanWorkspace({ operator, now }: Props) {
     if (!plan) return;
     setBusy(true);
     try {
-      const p = await api.proposeDownlinks(operator, plan.id);
+      const p = await api.proposeContacts(operator, plan.id);
       setProposals(p);
+      const n = (t: string) => p.filter((x) => x.activity.type === t).length;
       setNotice(
         p.length
-          ? { kind: "info", text: `${p.length} downlink(s) proposed (hatched bars). Review them, then accept or discard.` }
-          : { kind: "info", text: "No downlinks needed: all recorded data already has a downlink." },
+          ? { kind: "info", text: `${n("uplink")} uplink(s) and ${n("downlink")} downlink(s) proposed (hatched bars). Review them, then accept or discard.` }
+          : { kind: "info", text: "No contacts needed: every activity is commanded in time and all data has a downlink." },
       );
     } catch (err) {
       setNotice({ kind: "error", text: (err as Error).message });
@@ -203,7 +202,7 @@ export function PlanWorkspace({ operator, now }: Props) {
   const acceptProposals = async () => {
     if (!plan || proposals.length === 0) return;
     const items: NewActivity[] = proposals.map(({ activity: { id: _id, ...rest } }) => rest);
-    const v = await mutate(() => api.addActivities(operator, plan.id, plan.version, items), `Accepted ${items.length} downlink(s)`);
+    const v = await mutate(() => api.addActivities(operator, plan.id, plan.version, items), `Accepted ${items.length} contact(s)`);
     if (v) setProposals([]);
   };
 
@@ -228,7 +227,7 @@ export function PlanWorkspace({ operator, now }: Props) {
   const createPlan = async (name: string, hours: number) => {
     setBusy(true);
     try {
-      const start = new Date(Math.ceil((Date.now() + 15 * 60_000) / 60_000) * 60_000);
+      const start = new Date(Math.ceil((simNowMs() + 15 * 60_000) / 60_000) * 60_000);
       const v = await api.createPlan(operator, { name, start, durationHours: hours });
       setCreating(false);
       setPlanId(v.id);
@@ -243,35 +242,14 @@ export function PlanWorkspace({ operator, now }: Props) {
   // Select an activity and scroll the timeline to it if it is off-screen.
   const focus = (a: Activity) => {
     setSelected(a.id);
-    setView((v) => {
-      if (!v) return v;
-      const s = Date.parse(a.start);
-      if (s >= v[0].getTime() && s <= v[1].getTime()) return v;
-      const span = v[1].getTime() - v[0].getTime();
-      const start = Math.min(Math.max(s - span / 3, Date.parse(plan!.start)), Date.parse(plan!.end) - span);
-      return [new Date(start), new Date(start + span)];
-    });
+    reveal(Date.parse(a.start));
   };
   const focusById = (id: string) => {
     const a = plan?.activities.find((x) => x.id === id);
     if (a) focus(a);
   };
 
-  const setSpan = (hours: number) => {
-    if (!plan || !view) return;
-    const span = Math.min(hours * 3600_000, Date.parse(plan.end) - Date.parse(plan.start));
-    const start = Math.min(Math.max(view[0].getTime(), Date.parse(plan.start)), Date.parse(plan.end) - span);
-    setView([new Date(start), new Date(start + span)]);
-  };
-  const pan = (dir: number) => {
-    if (!plan || !view) return;
-    const span = view[1].getTime() - view[0].getTime();
-    const start = Math.min(Math.max(view[0].getTime() + (dir * span) / 2, Date.parse(plan.start)), Date.parse(plan.end) - span);
-    setView([new Date(start), new Date(start + span)]);
-  };
-
   // --- render ------------------------------------------------------------------
-  const spanH = view ? (view[1].getTime() - view[0].getTime()) / 3600_000 : 6;
 
   return (
     <div className="plan-ws">
@@ -339,15 +317,15 @@ export function PlanWorkspace({ operator, now }: Props) {
               {proposals.length > 0 ? (
                 <>
                   <button type="button" className="btn primary" onClick={acceptProposals} disabled={busy || !actions.edit.enabled}>
-                    Accept {proposals.length} downlinks
+                    Accept {proposals.length} contacts
                   </button>
                   <button type="button" className="btn" onClick={() => setProposals([])} disabled={busy}>
                     Discard
                   </button>
                 </>
               ) : (
-                <button type="button" className="btn" onClick={propose} disabled={busy || !actions.edit.enabled} title={actions.edit.reason ?? "Book contacts to empty the recorders"}>
-                  ⚙ Auto-schedule downlinks
+                <button type="button" className="btn" onClick={propose} disabled={busy || !actions.edit.enabled} title={actions.edit.reason ?? "Book uplinks so commands reach the satellites in time, and downlinks to empty the recorders"}>
+                  ⚙ Auto-schedule contacts
                 </button>
               )}
               <ActionButton label="Approve" state={actions.approve} busy={busy} onClick={approve} primary />
@@ -370,21 +348,9 @@ export function PlanWorkspace({ operator, now }: Props) {
           <section className="panel">
             <div className="panel-head">
               <h2>Plan timeline</h2>
-              <div className="zoom" role="group" aria-label="Timeline zoom">
-                <button type="button" className="btn small" onClick={() => pan(-1)} aria-label="Earlier">
-                  ◀
-                </button>
-                {SPANS_H.map((h) => (
-                  <button key={h} type="button" className={`btn small${Math.abs(spanH - h) < 0.01 ? " on" : ""}`} onClick={() => setSpan(h)}>
-                    {h}h
-                  </button>
-                ))}
-                <button type="button" className="btn small" onClick={() => pan(1)} aria-label="Later">
-                  ▶
-                </button>
-              </div>
+              <ZoomControls spanHours={spanHours} setSpan={setSpan} pan={pan} />
               <span className="hint">
-                <i className="key imaging" /> imaging <i className="key downlink" /> downlink <i className="key contact" /> contact <i className="key proposal" /> proposed ·
+                <i className="key imaging" /> imaging <i className="key uplink" /> uplink <i className="key downlink" /> downlink <i className="key contact" /> contact <i className="key proposal" /> proposed ·
                 Ctrl+wheel to zoom
               </span>
             </div>
@@ -442,6 +408,7 @@ export function PlanWorkspace({ operator, now }: Props) {
                 stations={stations}
                 issues={plan.validation.issues}
                 commands={(commands?.commands ?? []).filter((c) => c.activityId === selected)}
+                allCommands={commands?.commands}
                 editable={actions.edit.enabled && !busy}
                 onMove={move}
                 onDelete={remove}

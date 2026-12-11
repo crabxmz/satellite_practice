@@ -1,127 +1,163 @@
 # Satellite Mission Planning Console (practice project)
 
 A full-stack demo of the operator tooling behind a LEO SAR satellite
-constellation: monitoring where the satellites are, and **planning, validating,
-approving and registering what they will do**.
+constellation, covering the whole loop:
 
-- **Go backend** (Clean Architecture, REST): SGP4 orbit propagation, contact
-  and imaging-access prediction, a constraint checker for operation plans, a
-  command sequence generator, and a simulated satellite control system.
-- **React + TypeScript frontend**: a Deck.gl ground-track map, an editable
-  drag-and-drop plan timeline, validation feedback on the bars themselves, and
-  approval/registration workflows with four-eyes review.
+**plan → validate → approve → register → uplink → execute → reconcile → recover**
 
-| Planning: a drag pushes an acquisition out of its geometry window | Monitoring |
+- **Go backend** (Clean Architecture, REST): SGP4 propagation; contact and
+  imaging-access prediction; a constraint checker; command sequence
+  generation with uplink batching; and a simulated satellite control system
+  and spacecraft that uplinks, executes and reports back. It also supports
+  injected anomalies and rolling revisions that leave committed work alone.
+- **React + TypeScript frontend** with three views:
+  - **Monitor**: Deck.gl ground tracks.
+  - **Planning**: an editable drag-and-drop timeline with validation on the
+    bars and four-eyes approval.
+  - **Operations**: execution against the plan, attention items with
+    one-click recovery, telemetry, and training injects.
+
+| Operations: a station outage invalidates the registered plan | Planning: the recovery revision, with re-booked contacts proposed |
 |---|---|
-| ![planning](docs/planning-validation.png) | ![monitor](docs/screenshot.png) |
+| ![operations](docs/operations-attention.png) | ![recovery](docs/planning-recovery.png) |
 
-> The default data is a synthetic four-satellite constellation (`SAR-DEMO-1..4`),
-> an illustrative ground network and fictional customer orders. None of it
-> describes any real operator's spacecraft, stations or customers. The spacecraft
-> limits (storage, data rates, duty cycle) are plausible round numbers for a
-> ~100 kg-class SAR smallsat, not real specs. Set `TLE_SOURCE=celestrak` to load
-> real, publicly catalogued StriX TLEs from CelesTrak for the monitor view.
+> All data is synthetic: four `SAR-DEMO` satellites, an illustrative ground
+> network and fictional customer orders. Spacecraft limits are plausible round
+> numbers for a ~100 kg-class SAR smallsat, not real specs.
+> `TLE_SOURCE=celestrak` loads real, publicly catalogued StriX TLEs for the
+> Monitor view.
 
-## Why this project looks the way it does
+## How the project maps to the role
 
-The target role builds the **user-facing tools of an in-house spacecraft control
-subsystem**: turning flight dynamics and planning data into interfaces that let
-operators create plans, generate command sequences and register them with the
-satellite control system safely, with less manual work. This project is built
-around that workflow, not just around drawing orbits.
-
-| What the role needs | Where it is in this repo |
+| What the role needs | Where it is |
 |---|---|
-| Create operation plans | Planning tab: orders → imaging opportunities → plan timeline (`usecase/planning.go`, `planning/`) |
-| Generate command sequences | `domain/commands.go`: deterministic, time-tagged, per-satellite numbering, SHA-256 checksum |
-| Register to the satellite control system | `infrastructure/controlsystem`: port + simulated adapter that checks integrity and idempotency |
-| Mission planning parameters | Imaging access windows from SAR incidence angle (15°–45°), contact windows, storage model |
-| Reduce manual intervention | **Auto-schedule downlinks**: proposals the operator reviews, then accepts in one click |
-| Human-in-the-loop | Proposals are never applied automatically; validation is shown on the bars; four-eyes approval |
-| Safety and reliability first | Frozen approved plans, optimistic locking, checksums, audit trail, a full test suite |
-| Dashboards and visualisation | Deck.gl map, D3-scaled contact plan, storage chart, altitude chart |
-| Go: concurrency and Clean Architecture | errgroup worker pools, CAS updates, singleflight, ports and adapters |
-| UI testing strategy | Vitest + Testing Library: pure rules, components, drag/keyboard, workflows against a fake API |
+| Create operation plans | Planning: orders → imaging opportunities → timeline (`usecase/planning.go`, `frontend/src/planning`) |
+| Generate command sequences | `domain/commands.go`: deterministic, time-tagged, **each command assigned to the uplink pass that carries it**, SHA-256 checksum |
+| Register to the satellite control system | `ControlSystem` port. The simulated adapter checks integrity, uplink timing and idempotency, and supersedes earlier registrations. |
+| Manage daily operations | Operations view: execution state per activity, uplink batches, telemetry log, attention items |
+| Mission planning parameters | SAR incidence windows, contact windows, storage model, uplink deadlines |
+| Reduce manual intervention | **Auto-schedule contacts** books both the uplinks that carry commands and the downlinks that empty recorders, as proposals |
+| Human-in-the-loop | Proposals are never auto-applied. Four-eyes approval. Recovery is one click, but a person approves it. |
+| Safety, speed, usability | Committed work is locked; validation runs against live data; problems come first with the fix next to them |
+| Visualisation | Deck.gl map, D3-scaled timelines with execution overlays, storage chart |
+| Go concurrency, Clean Architecture | errgroup pools, CAS updates, singleflight, ports and adapters, a deterministic simulator |
+| UI testing strategy | 56 Vitest tests: pure rules, components, drag/keyboard, workflows against a fake API |
 
-## The planning workflow
+## Closing the loop: "registered" is not "on board"
+
+Time-tagged commands only run if they reach the spacecraft during a ground
+contact **before** they are due. This project models that explicitly.
 
 ```
- orders ──► opportunities ──► draft plan ──► validate ──► approve ──► register
-   (customer)  (SGP4 geometry)    ▲  edit/drag    (live)   (2nd person)  (control system)
-                                  │                            │
-                                  └────── revise (new draft revision + diff) ◄───┘
+ plan ─► approve ─► register ─► UPLINK pass ─► on board ─► execute ─► telemetry ─► reconcile
+                                    │ fails?                 │ fails?                  │
+                                    ▼                        ▼                         ▼
+                              commands skipped         activity failed          attention + recovery
 ```
 
-1. **Pick an order.** The left panel lists customer orders by priority. Selecting
-   one computes, for every satellite, the windows when the target is seen at a
-   usable radar incidence angle. Hovering a window highlights it on the timeline.
-2. **Add an acquisition** with one click. It is centred on the best geometry in
-   the window.
-3. **Edit on the timeline.** Each satellite row shows ground contacts (top lane)
-   and activities (bottom lane). Bars can be dragged, or nudged ±10 s with the
-   arrow keys (Shift: ±60 s), and the inspector shows the generated commands for
-   the selected activity. Every edit is versioned.
-4. **Validate continuously.** Each response carries the full validation result.
-   Errors outline bars in red and warnings in yellow, and the issue list jumps to
-   the offending activity.
-5. **Automate the tedious part.** *Auto-schedule downlinks* simulates onboard
-   storage and books the shortest contacts that empty each recorder, avoiding
-   antenna conflicts and slew violations. The results appear as hatched
-   proposals, and the operator decides.
-6. **Approve (four-eyes).** Anyone who edited the revision cannot approve it.
-   Approval re-validates the exact version, refuses on any error, generates the
-   command sequence and freezes it with a checksum.
-7. **Register.** The frozen sequence goes to the control system adapter, which
-   re-verifies the checksum, rejects commands in the past and is idempotent.
-8. **Revise.** Approved or registered plans cannot be edited. A revision copies
-   the activities with the same IDs, so the diff shows exactly what moved. When
-   the revision is registered, its parent becomes *superseded*.
+- **Uplink activities.** Commanding passes are scheduled like any other activity.
+  They may share a pass with a downlink at the same station (S-band commanding
+  alongside X-band data).
+- **`no_uplink` rule.** Every activity's first command must be preceded by an
+  uplink of that satellite ending ≥ 2 min earlier. Each command is assigned to
+  the latest such pass, which is visible in the command table and the inspector.
+- **Automation books uplinks.** For each uncovered activity it picks the
+  *latest* feasible pass before the deadline, so the batch is as fresh as
+  possible, while avoiding slew and antenna conflicts and station outages.
+- **Simulated control system and spacecraft** (`infrastructure/controlsystem`).
+  It is lazy and deterministic: each status request advances the registration
+  to "now". Uplink passes are acknowledged or fail (station outage, link loss).
+  Commands execute, fail (payload fault, no ground lock), or are skipped
+  because they never reached the satellite.
+- **Reconciliation** (`domain/execution.go`) turns command and batch reports
+  into operator-facing states (`planned → on board → in progress → completed`,
+  or `failed`, `missed`, `cancelled`) and into **attention items**:
 
-![revision diff](docs/planning-revision.png)
+| Code | Raised when | Suggested action |
+|---|---|---|
+| `uplink_failed` | A commanding pass was not acknowledged; lists the activities that will not run | Recovery revision |
+| `imaging_failed` / `downlink_failed` | Execution reported an error | Re-task the order / re-book the downlink |
+| `activity_missed` | The time tag passed with the commands not on board | Recovery revision |
+| `at_risk` | Starts within 15 min and its batch failed | Act now |
+| `plan_invalidated` | Upcoming activities fail validation against **current** orbit data or ground status; the reasons are listed | Recovery revision |
+| `committed_contact_at_risk` | Committed (on-board) work falls in a new outage and will fail | Plan a replacement |
 
-### Constraint checks (`backend/internal/domain/validate.go`)
+### Rolling revisions: never re-command what is already working
 
-The rules are pure functions over a `ValidationInput`. The use case precomputes
-the orbit-dependent parts (contact windows, incidence over each acquisition), so
-every rule can be unit-tested without SGP4.
+Revising a registered plan rolls it forward:
+
+- **Locked**: anything in the past, starting within the command lead time, or
+  whose commands are **already on board**. It cannot be edited, is not commanded
+  again, and keeps its state from the original registration.
+- **Dropped**: committed work that failed, was missed or was cancelled, because
+  it did not happen. This is recorded in the audit log.
+- **Editable**: everything else, which is re-commanded through new uplinks.
+
+When the revision is registered, the control system **supersedes** the old
+registration. Pending commands are cancelled, except those of activities the
+revision kept. The Operations view merges both registrations, so locked
+activities still show their true state.
+
+![recovered](docs/operations-recovered.png)
+
+### Training injects and the simulation clock
+
+Operators rehearse anomalies. The Operations view can **declare a station
+outage** or **apply an orbit determination update** (shifting a satellite
+along-track by N seconds), which is what invalidates approved geometry in real
+life. Both feed into validation and the simulator, exactly as real data would.
+
+`SIM_SPEED` accelerates the single server clock (for example ×30: a day runs in
+48 minutes). The frontend syncs to `/api/v1/clock`, so countdowns, "now" lines
+and validation always agree with the server. It never uses the browser's clock.
+
+## Planning features
+
+1. **Orders → opportunities.** For each satellite, windows when the target is at
+   15°–45° SAR incidence; one click adds an acquisition centred on the best
+   geometry.
+2. **Timeline editing.** Drag, ±10 s arrow-key nudges, Ctrl+wheel zoom, and an
+   overview strip. Locked bars cannot be moved.
+3. **Continuous validation.** Errors and warnings are drawn on the bars and
+   listed with jump-to links.
+4. **Auto-schedule contacts.** Hatched proposals (violet for uplinks, blue for
+   downlinks) that you accept or discard.
+5. **Four-eyes approval.** It re-validates the exact version and freezes the
+   commands with a checksum.
+6. **Register** with the uplink batches, then **revise** with a diff against
+   the parent.
+
+### Constraint checks (`domain/validate.go`)
 
 | Code | Severity | Rule |
 |---|---|---|
-| `no_contact` | error | A downlink must lie fully inside a contact window of that satellite and station |
-| `antenna_conflict` | error | One antenna can serve one satellite at a time |
-| `activity_overlap` / `insufficient_slew_time` | error | A satellite does one thing at a time, with ≥ 60 s to re-point between activities |
+| `no_uplink` | error | Commands must be on board ≥ 2 min before the activity's first command |
+| `short_uplink` | error | A commanding pass needs ≥ 90 s to load and verify |
+| `no_contact` | error | Up- and downlinks must lie within a contact window |
+| `station_outage` | error | No contacts during a declared outage |
+| `antenna_conflict` | error | One antenna serves one satellite at a time |
+| `activity_overlap` / `insufficient_slew_time` | error | One thing at a time, ≥ 60 s to re-point (uplink and downlink in the same pass are allowed) |
 | `incidence_out_of_range` / `target_not_visible` | error | SAR needs 15°–45° incidence for the whole acquisition |
-| `imaging_duration` | error | Acquisitions last 10–60 s |
-| `duty_cycle_exceeded` | error | ≤ 120 s of imaging per orbit (power and thermal budget) |
-| `storage_overflow` | error | The recorder (64 GB) must not overflow; imaging fills it at the mode's data rate and downlinks drain it at 100 MB/s |
-| `too_late_to_command` | error | Activities must start ≥ 10 min from now so commands can be uplinked |
-| `outside_plan_window`, `unknown_*` | error | Referential and window integrity |
-| `storage_high` | warning | Recorder above 80 % |
-| `data_not_downlinked` | warning | Data still on board at plan end, so customers would not receive it |
-| `empty_downlink`, `short_downlink` | warning | Wasted contact time |
-| `stale_orbit_data` | warning | TLE older than 72 h, so the geometry checks are unreliable |
+| `imaging_duration`, `duty_cycle_exceeded`, `storage_overflow` | error | 10–60 s acquisitions; ≤ 120 s imaging per orbit; 64 GB recorder |
+| `too_late_to_command` | error | New draft activities need ≥ 10 min of lead time |
+| `committed_contact_at_risk` | warning | Locked contact during an outage |
+| `empty_uplink`, `empty_downlink`, `short_downlink` | warning | Wasted contact time |
+| `storage_high`, `data_not_downlinked`, `stale_orbit_data` | warning | Recorder above 80 %, data left on board, TLE older than 72 h |
 
 ### Safety design
 
 | Concern | Mechanism |
 |---|---|
-| Two operators editing at once | Every mutation sends the version it was based on. The repository does compare-and-swap, and a stale write gets **409** and the UI reloads with an explanation. A test runs 10 concurrent edits and expects exactly 1 winner. |
-| Approving something different from what was reviewed | Approval validates version *N* and then CAS-updates only if the plan is still *N* |
-| Self-approval | Contributors to a revision are recorded. The backend returns **403 four_eyes**, and the UI disables the button and says why. |
-| Changing an approved plan | Approved and registered plans are immutable; changes require a revision |
-| Corrupted or altered command sequence | SHA-256 over a canonical encoding, checked at approval, at registration, and again by the control system |
-| Retried registration | The control system is idempotent per (plan, checksum) |
-| "Who did that?" | An append-only audit entry on every transition, with actor and version |
-| Automation surprises | Automation returns proposals only. Nothing changes until a human accepts. |
-
-## Monitoring view
-
-| Area | What it does |
-|---|---|
-| **Fleet panel** | Live lat/lon/altitude (5 s refresh), next contact countdown, TLE age warning |
-| **Ground track map** | Deck.gl: land, graticule, day/night terminator, past and future tracks split at the antimeridian, station visibility circles, tooltips |
-| **Contact plan** | 13-hour Gantt of passes per station, with a "now" line |
-| **Upcoming contacts and altitude profile** | AOS countdowns, durations, max elevation; osculating altitude chart |
+| Concurrent edits | Every mutation sends its base version. The store does compare-and-swap, and a stale write gets 409 and the UI reloads. Tested with 10-way concurrency. |
+| Approving something other than what was reviewed | Approval validates version *N* and CAS-updates only if the plan is still *N* |
+| Self-approval | 403 `four_eyes`; the UI explains why the button is disabled |
+| Changing frozen plans | Approved and registered plans are immutable; changes go through a revision |
+| Commands that never reach the spacecraft | The `no_uplink` rule; the control system rejects commands without a pass that completes before them |
+| Double commanding after replanning | Committed and on-board activities are locked; supersede keeps them and cancels the rest |
+| Corrupted sequences | SHA-256 checked at approval, at registration, and by the control system |
+| Retries | Registration is idempotent per (plan, checksum), even after the commands' times have passed |
+| Automation surprises | Proposals only; nothing changes until a person accepts |
+| Traceability | Append-only audit log per plan, plus a telemetry event log per registration |
 
 ## Architecture
 
@@ -129,139 +165,120 @@ every rule can be unit-tested without SGP4.
 backend/
 ├── cmd/server/                  composition root, config, demo seed, graceful shutdown
 └── internal/
-    ├── domain/                  pure business logic, no dependencies
-    │   ├── tle.go               TLE parsing and validation
-    │   ├── plan.go              Plan, Activity, lifecycle (draft → approved → registered)
-    │   ├── validate.go          constraint rules and storage simulation
-    │   └── commands.go          command sequence generation, checksum, revision diff
+    ├── domain/                  pure business logic
+    │   ├── plan.go              Plan, Activity (imaging/downlink/uplink, locked), lifecycle
+    │   ├── validate.go          constraint rules, uplink coverage, storage simulation
+    │   ├── commands.go          command generation, uplink batching, checksum, diff
+    │   ├── execution.go         execution states, reconciliation, attention items
+    │   └── tle.go               TLE parsing, along-track orbit updates
     ├── usecase/                 application services and ports
-    │   ├── tracking.go          fleet status, ground tracks
-    │   ├── passes.go            contact prediction
-    │   └── planning.go          opportunities, editing, automation, approval, registration
+    │   ├── planning.go          opportunities, editing, contact automation, approval, registration
+    │   └── execution.go         execution view, rolling revisions, outages, orbit updates
     ├── infrastructure/
-    │   ├── propagator/          SGP4 adapter (go-satellite)
-    │   ├── repository/          TLEs (demo/CelesTrak), stations, orders, plans (CAS store)
-    │   └── controlsystem/       simulated satellite control system
-    └── interface/httpapi/       REST handlers, DTOs, error mapping, middleware
+    │   ├── propagator/          SGP4 adapter
+    │   ├── repository/          TLEs, stations, orders, plans (CAS), outages
+    │   └── controlsystem/       simulated control system and spacecraft
+    ├── simclock/                accelerated simulation clock
+    └── interface/httpapi/       REST handlers, DTOs, error mapping
 frontend/src/
-├── api/                         typed client mirroring the Go DTOs
-├── components/                  monitoring: map, contact plan, tables, charts
-├── planning/                    planning: workspace, timeline, orders, inspector, panels, rules
-├── hooks/                       polling with abort, operator identity, clock, element size
-└── lib/                         geometry (antimeridian, footprint, sun), formatting, colours
+├── planning/                    workspace, timeline, orders, inspector, panels, rules, zoom hook
+├── operations/                  execution view, attention, event log, batches, training injects
+├── components/                  monitoring map and charts
+├── api/  hooks/  lib/           typed client, polling, operator identity, simulation clock, geometry
 ```
-
-Dependencies only point inward (`httpapi → usecase → domain`). Infrastructure
-implements interfaces declared in `usecase`, and only `cmd/server` knows the
-concrete types. Swapping the in-memory plan store for PostgreSQL, or the
-simulated control system for a real gRPC client, touches one adapter each.
-
-### Concurrency
-
-- **Pass prediction and imaging opportunities** fan out per satellite or
-  (satellite, station) pair on an `errgroup` with `SetLimit`. Results go into
-  pre-sized slices, so no mutex is needed, and the first error cancels the rest.
-- **Plan store**: the read-modify-write runs under a lock with a version check,
-  which gives the same guarantee as `UPDATE … WHERE version = $n` in SQL.
-- **CelesTrak client**: RWMutex cache plus `singleflight`, falling back to stale
-  data and then to demo data.
-- **Request contexts** have deadlines that are checked inside propagation loops.
-- CI runs `go test -race`.
-
-### Algorithms
-
-- **Contacts**: 30 s scan of elevation above the mask, bisection to 1 s for
-  AOS/LOS, ternary search for TCA.
-- **Imaging access**: the same edge-finding on `incidence = 90° − elevation`
-  seen from the target, plus a 5 s sweep for the best (steepest) geometry.
-- **Downlink automation**: greedy in time order. For each contact, it simulates
-  storage with the activities accepted so far, books just enough time to empty
-  the recorder (plus margin), and skips the contact if it would conflict on the
-  satellite or the antenna.
 
 ## API
 
 | Method & path | Purpose |
 |---|---|
-| `GET /api/v1/satellites`, `/satellites/{id}`, `/satellites/{id}/groundtrack` | Fleet state and tracks |
-| `GET /api/v1/groundstations`, `GET /api/v1/passes` | Stations and contact windows |
-| `GET /api/v1/targets`, `GET /api/v1/limits` | Customer orders, spacecraft limits |
-| `GET /api/v1/opportunities?target=&start=&duration=` | Imaging access windows |
-| `GET /api/v1/plans`, `POST /api/v1/plans` | List / create plans |
-| `GET /api/v1/plans/{id}` | Plan, validation, storage profiles, contacts and audit in one payload |
-| `POST /api/v1/plans/{id}/activities` | Add activities `{version, activities[]}` |
-| `PATCH /api/v1/plans/{id}/activities/{aid}` | Move or resize `{version, start, end}` |
-| `DELETE /api/v1/plans/{id}/activities/{aid}?version=` | Remove |
-| `POST /api/v1/plans/{id}/proposals/downlinks` | Automation proposals (not applied) |
-| `POST /api/v1/plans/{id}/approve` | `{version}`, four-eyes, freezes commands |
-| `POST /api/v1/plans/{id}/register` | `{version}`, sends to the control system |
-| `POST /api/v1/plans/{id}/revisions` | New draft revision |
-| `GET /api/v1/plans/{id}/diff`, `/commands` | Revision diff; frozen or preview command sequence |
+| `GET /api/v1/clock` | Server (simulation) time and speed |
+| `GET /api/v1/satellites`, `…/{id}/groundtrack`, `GET /api/v1/passes`, `/groundstations` | Monitoring |
+| `POST /api/v1/satellites/{id}/orbit-update` | Inject new elements `{alongTrackShiftSec}` |
+| `GET /api/v1/targets`, `/limits`, `/opportunities?target=` | Orders, spacecraft limits, imaging windows |
+| `GET\|POST /api/v1/plans`, `GET /api/v1/plans/{id}` | Plans, with validation, storage, contacts and audit |
+| `POST …/activities`, `PATCH\|DELETE …/activities/{aid}` | Versioned edits |
+| `POST …/proposals/contacts` | Proposed uplinks and downlinks |
+| `POST …/approve`, `…/register`, `…/revisions` | Workflow |
+| `GET …/diff`, `…/commands`, `…/execution` | Revision diff, commands (with uplink IDs), reconciled execution |
+| `GET\|POST /api/v1/outages`, `DELETE /api/v1/outages/{oid}` | Ground station outages |
 
-Mutations identify the operator with an `X-Operator` header. In production this
-would come from SSO or session auth, never from a client-supplied header.
 Errors use `{"error":{"code","message"}}`:
 
-| Status | Codes | What the UI does |
-|---|---|---|
-| 400 | `bad_request` | Shows the message |
-| 403 | `four_eyes` | Asks for another operator |
-| 404 | `not_found` | Shows the message |
-| 409 | `version_conflict` | Reloads and explains |
-| 409 | `invalid_state` | Shows the message |
-| 422 | `approval_blocked` | Includes `issues[]`; the UI switches to the validation tab |
+| Status | Codes |
+|---|---|
+| 400 | `bad_request` |
+| 403 | `four_eyes` |
+| 404 | `not_found` |
+| 409 | `version_conflict`, `invalid_state` |
+| 422 | `approval_blocked`, with `issues[]` |
 
 ## Running it
 
 Requirements: Go 1.24+ and Node 22+.
 
 ```bash
-make dev-api            # API on :8080, with a seeded demo plan by "alice"
+make demo               # API on :8080 with a ×30 clock and occasional failures
+make dev-api            # same at real time
 cd frontend && npm install && npm run dev    # UI on http://localhost:5173
 ```
 
-To try the four-eyes flow, open **Planning**, press *Auto-schedule downlinks*,
-accept the proposals, then change the operator name in the header to `bob` and
-approve.
+The server seeds a **registered** "Daily operation plan" that is already
+executing, and a **draft** "Next-day plan". Things to try:
+
+- **Operations**: watch uplinks get acknowledged and acquisitions complete.
+  Declare an outage at the station of the next scheduled uplink, then
+  **Create recovery revision**.
+- **Planning**, in the revision: committed work is locked. Delete the contacts
+  flagged with `station_outage`, press **Auto-schedule contacts**, accept, then
+  switch the operator to `dave`, **Approve** and **Register**.
+- **Operations** again: the revision runs, and the old registration shows as
+  superseded in the event log.
 
 ```bash
 make test               # go vet + go test -race, then tsc + vitest
-docker build -t stallite-practice . && docker run -p 8080:8080 stallite-practice
 ```
 
 | Env var | Default | Meaning |
 |---|---|---|
-| `ADDR` | `:8080` | Listen address |
-| `TLE_SOURCE` | `demo` | `demo` (synthetic, re-epoched to today) or `celestrak` |
-| `CELESTRAK_URL` | STRIX name query | Any CelesTrak `FORMAT=TLE` URL |
-| `CORS_ORIGIN` | `http://localhost:5173` | Allowed dev origin |
-| `STATIC_DIR` | *(off)* | Serve a built frontend from this directory |
-| `SEED_PLAN` | `true` | Create a demo draft at startup |
+| `SIM_SPEED` | `1` | Simulation clock acceleration |
+| `SIM_UPLINK_FAIL_RATE` / `SIM_PAYLOAD_FAIL_RATE` | `0.05` / `0.03` | Random failure rates (deterministic per item) |
+| `TLE_SOURCE` | `demo` | `demo` or `celestrak` |
+| `SEED_PLAN` | `true` | Seed the registered and draft plans |
+| `ADDR`, `CORS_ORIGIN`, `STATIC_DIR`, `CELESTRAK_URL` | | Server settings |
 
 ## Tests
 
-- **Go**: domain rules table-driven per constraint; the plan lifecycle and
-  four-eyes rule; deterministic command generation and checksum; revision diff;
-  SGP4 against the Vallado reference; the full workflow on real geometry
-  (opportunity → proposals → approve → register → revise → supersede);
-  10-way concurrent edits; and the HTTP contract including every error code.
-  Domain coverage is 87 %, HTTP 85 %.
-- **Frontend**: 49 tests. These cover the action rules (who may approve, and
-  why not), timeline rendering, click, keyboard and **drag** rescheduling, frozen
-  plans rejecting edits, panels, and workspace flows against a fake API
-  (four-eyes, approve with version, conflict reload, accepting proposals).
+- **Go** (all with `-race`):
+  - Every constraint rule, including uplink coverage and outages.
+  - Command-to-uplink assignment, reconciliation states and attention items.
+  - Simulator behaviour: nominal run, outages, failure rates, supersede,
+    idempotency.
+  - End to end on real SGP4 geometry: a nominal closed loop; **proactive
+    recovery from a station outage**; a payload failure dropped from the
+    revision; **an orbit update invalidating a registered plan**; on-board work
+    staying committed in a revision.
+  - The HTTP contract for every endpoint and error code.
+- **Frontend** (56 tests): simulation clock sync; action rules; timeline
+  rendering, drag and keyboard; locked and executed bars; inspector; Operations
+  view (attention first, one-click recovery, event filter, outage injection);
+  and workspace flows against a fake API.
 
 ## Known limitations and next steps
 
-- **State is in memory.** A real deployment would use PostgreSQL with a
-  `version` column and an outbox for registration events.
-- **No authentication.** The operator name is self-declared. Use SSO and role-based
-  permissions (planner, approver, observer).
-- **Simplified physics.** Spherical-Earth incidence, no attitude or slew-rate
-  model, a duty-cycle proxy instead of an energy and eclipse model, and TLE/SGP4
-  geometry. Real planning uses precise orbit data and a proper power simulation.
-- **Polling, not push.** Server-sent events or WebSockets would make
-  multi-operator edits appear instantly.
-- **Ideas:** gRPC next to REST (the use cases are transport-agnostic),
-  undo/redo, an antenna-booking view per station, an optimiser for imaging
-  selection by order priority, and a CesiumJS globe for polar passes.
+- **In-memory state.** Production would use PostgreSQL (with a `version`
+  column), and telemetry would be ingested from the real control system
+  instead of polled from a simulator.
+- **No authentication.** Use SSO and roles (planner, approver, operator).
+- **Simplified physics.** Spherical-Earth incidence, no attitude or slew-rate or
+  power model, TLE/SGP4 geometry.
+- **Storage simulation is optimistic about committed work.** It assumes a
+  locked downlink at risk still succeeds. It should treat at-risk contacts as
+  failing, so automation books a replacement on its own.
+- **Polling.** SSE or WebSockets would push telemetry and plan changes instantly.
+- **Ideas:**
+  - Selective unlock of on-board activities (deleting on-board time tags via
+    an uplink).
+  - Redundant uplinks for critical activities.
+  - An optimiser for order selection by priority.
+  - gRPC next to REST.
+  - A CesiumJS globe.

@@ -7,6 +7,7 @@ import (
 	_ "embed"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/crabxmz/stallite_practice/backend/internal/domain"
@@ -20,14 +21,19 @@ import (
 //go:embed data/tles.txt
 var demoTLEs string
 
-// Static is an in-memory satellite repository. It is read-only after
-// construction, so it is safe for concurrent use.
+// Static is an in-memory satellite repository, safe for concurrent use. It
+// accepts element updates (simulated orbit determination) through
+// UpdateElements.
 type Static struct {
+	mu   sync.RWMutex
 	sats []domain.Satellite
 	byID map[int]int
 }
 
-var _ usecase.SatelliteRepository = (*Static)(nil)
+var (
+	_ usecase.SatelliteRepository = (*Static)(nil)
+	_ usecase.ElementsWriter      = (*Static)(nil)
+)
 
 // NewStatic builds a repository from TLE text (2- or 3-line format).
 func NewStatic(tleText string) (*Static, error) {
@@ -83,10 +89,26 @@ func NewDemoAt(t time.Time) *Static {
 }
 
 func (r *Static) List(context.Context) ([]domain.Satellite, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	return append([]domain.Satellite(nil), r.sats...), nil
 }
 
+// UpdateElements replaces a satellite's orbital elements.
+func (r *Static) UpdateElements(_ context.Context, sat domain.Satellite) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	i, ok := r.byID[sat.NoradID]
+	if !ok {
+		return fmt.Errorf("satellite %d: %w", sat.NoradID, domain.ErrNotFound)
+	}
+	r.sats[i] = sat
+	return nil
+}
+
 func (r *Static) Get(_ context.Context, id int) (domain.Satellite, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	i, ok := r.byID[id]
 	if !ok {
 		return domain.Satellite{}, fmt.Errorf("satellite %d: %w", id, domain.ErrNotFound)
