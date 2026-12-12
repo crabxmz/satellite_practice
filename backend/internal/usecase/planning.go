@@ -322,6 +322,9 @@ func (p *Planner) validationInput(ctx context.Context, plan domain.Plan) (domain
 	if in.Outages, err = p.outages.List(ctx); err != nil {
 		return in, err
 	}
+	if in.External, err = p.externalCommitments(ctx, plan, in.Now); err != nil {
+		return in, err
+	}
 
 	// Incidence over each acquisition, sampled every 5 s.
 	orbits := map[int]Orbit{}
@@ -565,6 +568,11 @@ func (p *Planner) ProposeContacts(ctx context.Context, planID string) ([]Proposa
 	const edge = 30 * time.Second // keep away from the elevation mask where the link is weakest
 
 	work := plan.Clone()
+	external := make([]domain.Activity, len(in.External))
+	for i, x := range in.External {
+		external[i] = x.Activity
+	}
+	busy := func() []domain.Activity { return append(slices.Clone(work.Activities), external...) }
 	add := func(a domain.Activity) {
 		work.Activities = append(work.Activities, a)
 		work.SortActivities()
@@ -588,7 +596,7 @@ func (p *Planner) ProposeContacts(ctx context.Context, planID string) ([]Proposa
 		need := time.Duration((stored/lim.DownlinkRateMBps)*float64(time.Second)) + 20*time.Second
 		end = minTime(end, start.Add(max(need, lim.MinDownlink)))
 		cand := domain.Activity{ID: p.newID(), Type: domain.ActivityDownlink, SatelliteID: c.SatelliteID, StationID: c.StationID, Start: start, End: end.Truncate(time.Second)}
-		if conflicts(work.Activities, cand, lim.SlewMargin, in.Outages) {
+		if conflicts(busy(), cand, lim.SlewMargin, in.Outages) {
 			continue
 		}
 		add(cand)
@@ -634,7 +642,7 @@ func (p *Planner) ProposeContacts(ctx context.Context, planID string) ([]Proposa
 			}
 			cand := domain.Activity{ID: p.newID(), Type: domain.ActivityUplink, SatelliteID: c.SatelliteID, StationID: c.StationID,
 				Start: hi.Add(-uplinkLen).Truncate(time.Second), End: hi.Truncate(time.Second)}
-			if conflicts(work.Activities, cand, lim.SlewMargin, in.Outages) {
+			if conflicts(busy(), cand, lim.SlewMargin, in.Outages) {
 				continue
 			}
 			chosen, via = &cand, c
@@ -757,6 +765,20 @@ func (p *Planner) Register(ctx context.Context, actor, planID string, version in
 	if domain.Checksum(plan.Commands) != plan.CommandChecksum {
 		return PlanView{}, errors.New("command checksum mismatch; refusing to register")
 	}
+	now := p.now().UTC()
+	if by := plan.RegisterBy(); !by.IsZero() && now.After(by) {
+		return PlanView{}, fmt.Errorf("%w at %s: the first uplink pass starts at %s, too soon to load the sequence; create a revision to re-plan",
+			domain.ErrRegistrationWindowClosed, by.Format("15:04:05Z"), by.Add(domain.RegistrationLead).Format("15:04:05Z"))
+	}
+	// Re-validate against what is true now: another plan may have been
+	// registered since approval, or orbit data and station status changed.
+	in, err := p.validationInput(ctx, plan)
+	if err != nil {
+		return PlanView{}, err
+	}
+	if rep := domain.Validate(in); rep.Count(domain.SeverityError) > 0 {
+		return PlanView{}, &domain.RegistrationBlockedError{Issues: rep.Issues}
+	}
 	req := RegistrationRequest{PlanID: plan.ID, Commands: plan.Commands, Checksum: plan.CommandChecksum, Uplinks: domain.Batches(plan, plan.Commands)}
 	if plan.ParentID != "" {
 		if parent, err := p.plans.Get(ctx, plan.ParentID); err == nil && parent.RegistrationID != "" && parent.Status != domain.PlanSuperseded {
@@ -770,7 +792,7 @@ func (p *Planner) Register(ctx context.Context, actor, planID string, version in
 	}
 	regID, err := p.control.Register(ctx, req)
 	if err != nil {
-		return PlanView{}, fmt.Errorf("control system rejected the sequence: %w", err)
+		return PlanView{}, fmt.Errorf("%w: %v", domain.ErrRegistrationRejected, err)
 	}
 	updated, err := p.plans.Update(ctx, planID, version, func(pl *domain.Plan) error {
 		return pl.MarkRegistered(actor, p.now().UTC(), regID)

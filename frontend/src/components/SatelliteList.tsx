@@ -2,7 +2,8 @@ import type { Pass, Satellite } from "../api/types";
 import { rgb, type RGB } from "../lib/colors";
 import { countdown, formatLat, formatLon } from "../lib/format";
 
-/** TLEs older than this predict noticeably worse; operators should be warned. */
+/** Defaults; the backend's /limits are the source of truth. */
+export const TLE_WARN_HOURS = 24;
 export const STALE_TLE_HOURS = 72;
 
 interface Props {
@@ -11,14 +12,19 @@ interface Props {
   selectedId: number | undefined;
   onSelect: (noradId: number) => void;
   now: Date;
+  /** Older than this: amber "aging" (predictions degrading). */
+  warnHours?: number;
+  /** Older than this: red "stale" (geometry checks unreliable). */
+  staleHours?: number;
 }
 
-export function SatelliteList({ satellites, passes, selectedId, onSelect, now }: Props) {
+export function SatelliteList({ satellites, passes, selectedId, onSelect, now, warnHours = TLE_WARN_HOURS, staleHours = STALE_TLE_HOURS }: Props) {
   return (
     <ul className="sat-list" aria-label="Satellites">
       {satellites.map(({ sat, color }) => {
         const next = passes.find((p) => p.satelliteId === sat.noradId && new Date(p.los) > now);
-        const stale = sat.tleAgeHours > STALE_TLE_HOURS;
+        const stale = sat.tleAgeHours > staleHours;
+        const aging = !stale && sat.tleAgeHours > warnHours;
         const selected = sat.noradId === selectedId;
         return (
           <li key={sat.noradId}>
@@ -50,8 +56,11 @@ export function SatelliteList({ satellites, passes, selectedId, onSelect, now }:
                 </div>
                 <div>
                   <dt>TLE age</dt>
-                  <dd className={stale ? "warn" : undefined} title={stale ? "Elements are old; predictions degrade" : undefined}>
-                    {sat.tleAgeHours.toFixed(1)} h{stale ? " ⚠ stale" : ""}
+                  <dd
+                    className={stale ? "bad" : aging ? "warn" : undefined}
+                    title={stale ? `Older than ${staleHours} h: geometry checks unreliable, refresh before planning` : aging ? `Older than ${warnHours} h: timing errors growing` : undefined}
+                  >
+                    {sat.tleAgeHours.toFixed(1)} h{stale ? " ⚠ stale" : aging ? " ⚠ aging" : ""}
                   </dd>
                 </div>
               </dl>

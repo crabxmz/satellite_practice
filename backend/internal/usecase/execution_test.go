@@ -292,3 +292,66 @@ func TestRevisionKeepsOnBoardWorkCommitted(t *testing.T) {
 		}
 	}
 }
+
+// Regression: a second plan overlapping a registered one must not be able
+// to command the same satellite or book the same antenna.
+func TestOverlappingPlanCannotDoubleBook(t *testing.T) {
+	e := newEnv(t, 0, 0)
+	ctx := context.Background()
+	reg := registeredPlan(t, e)
+	dl := byType(reg.Plan, domain.ActivityDownlink)[0]
+
+	v, _ := e.pl.CreatePlan(ctx, "carol", "Urgent tasking", now.Add(30*time.Minute), 24*time.Hour)
+	v, err := e.pl.AddActivities(ctx, "carol", v.Plan.ID, v.Plan.Version, []usecase.NewActivity{{
+		Type: domain.ActivityDownlink, SatelliteID: dl.SatelliteID, StationID: dl.StationID, Start: dl.Start, End: dl.End,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := codes(v); c["error:conflicts_with_registered_plan"] != 1 {
+		t.Fatalf("issues = %v", c)
+	}
+	var blocked *domain.ApprovalBlockedError
+	if _, err := e.pl.Approve(ctx, "bob", v.Plan.ID, v.Plan.Version); !errors.As(err, &blocked) {
+		t.Fatalf("approve: %v", err)
+	}
+	// Automation must route around the other plan's commitments.
+	v, _ = e.pl.DeleteActivity(ctx, "carol", v.Plan.ID, v.Plan.Version, v.Plan.Activities[0].ID)
+	opps, _ := e.pl.Opportunities(ctx, "ORD-108", now.Add(2*time.Hour), 10*time.Hour)
+	v, _ = e.pl.AddActivities(ctx, "carol", v.Plan.ID, v.Plan.Version, []usecase.NewActivity{{
+		Type: domain.ActivityImaging, SatelliteID: opps[0].SatelliteID, TargetID: "ORD-108", Start: opps[0].SuggestedStart, End: opps[0].SuggestedEnd,
+	}})
+	props, _ := e.pl.ProposeContacts(ctx, v.Plan.ID)
+	v = acceptAll(t, e.pl, "carol", v, props)
+	for _, is := range v.Report.Issues {
+		if is.Code == "conflicts_with_registered_plan" || is.Code == "antenna_booked" {
+			t.Errorf("automation created a cross-plan conflict: %s", is.Message)
+		}
+	}
+}
+
+// Regression: registering after the first uplink pass must fail with a clear
+// reason, not an internal error.
+func TestLateRegistrationIsRefusedClearly(t *testing.T) {
+	e := newEnv(t, 0, 0)
+	ctx := context.Background()
+	v, _ := e.pl.CreatePlan(ctx, "alice", "Late", now.Add(30*time.Minute), 24*time.Hour)
+	opps, _ := e.pl.Opportunities(ctx, "ORD-101", now.Add(4*time.Hour), 10*time.Hour)
+	v, _ = e.pl.AddActivities(ctx, "alice", v.Plan.ID, v.Plan.Version, []usecase.NewActivity{{
+		Type: domain.ActivityImaging, SatelliteID: opps[0].SatelliteID, TargetID: "ORD-101", Start: opps[0].SuggestedStart, End: opps[0].SuggestedEnd,
+	}})
+	props, _ := e.pl.ProposeContacts(ctx, v.Plan.ID)
+	v = acceptAll(t, e.pl, "alice", v, props)
+	v, err := e.pl.Approve(ctx, "bob", v.Plan.ID, v.Plan.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	by := v.Plan.RegisterBy()
+	if by.IsZero() {
+		t.Fatal("approved plan has no registration deadline")
+	}
+	e.clock = by.Add(time.Second)
+	if _, err := e.pl.Register(ctx, "bob", v.Plan.ID, v.Plan.Version); !errors.Is(err, domain.ErrRegistrationWindowClosed) {
+		t.Fatalf("late register: %v", err)
+	}
+}

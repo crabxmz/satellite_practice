@@ -4,6 +4,8 @@ export interface ActionState {
   enabled: boolean;
   /** Why the action is disabled, shown as a tooltip and hint. */
   reason?: string;
+  /** Approval is blocked only because the current operator edited the plan. */
+  fourEyes?: boolean;
 }
 
 export interface PlanActions {
@@ -18,7 +20,7 @@ export interface PlanActions {
  * enforces the same rules. Showing them in the UI with a reason stops
  * operators from clicking into an error.
  */
-export function planActions(plan: PlanView | undefined, operator: string): PlanActions {
+export function planActions(plan: PlanView | undefined, operator: string, now: Date = new Date()): PlanActions {
   const off = (reason: string): ActionState => ({ enabled: false, reason });
   if (!plan) {
     const none = off("No plan selected");
@@ -37,9 +39,11 @@ export function planActions(plan: PlanView | undefined, operator: string): PlanA
   else if (plan.activities.length === 0) approve = off("Plan has no activities");
   else if (plan.validation.errors > 0) approve = off(`${plan.validation.errors} validation error(s) must be fixed first`);
   else if (plan.contributors.includes(operator))
-    approve = off(`Four-eyes rule: you edited this revision, so another operator must approve it`);
+    approve = { ...off(`Four-eyes rule: you edited this revision, so another operator must approve it`), fourEyes: true };
 
-  const register = plan.status === "approved" ? { enabled: true } : off("Only approved plans can be registered");
+  let register: ActionState = plan.status === "approved" ? { enabled: true } : off("Only approved plans can be registered");
+  if (plan.status === "approved" && plan.registerBy && now.getTime() > Date.parse(plan.registerBy))
+    register = off("Registration window closed: the first uplink pass is too close. Create a revision to re-plan.");
   const revise =
     plan.status === "approved" || plan.status === "registered"
       ? { enabled: true }

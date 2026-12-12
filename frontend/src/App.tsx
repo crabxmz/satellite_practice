@@ -46,10 +46,14 @@ export default function App() {
     PLAN_POLL_MS,
   );
 
+  const limits = usePolling((signal) => api.limits(signal), 10 * PLAN_POLL_MS);
   const satellites = useMemo(() => fleet.data ?? [], [fleet.data]);
   const idsKey = satellites.map((s) => s.noradId).join(",");
 
-  // Ground tracks for the whole fleet, refreshed once a minute.
+  // Ground tracks for the whole fleet. Refresh often enough that the drawn
+  // future never shrinks by more than ~5 simulated minutes, whatever the
+  // simulation speed (once a minute at real time, every 10 s at ×30).
+  const trackRefreshMs = Math.max(5_000, Math.min(PLAN_POLL_MS, (5 * 60_000) / speed));
   const tracks = usePolling(
     (signal) =>
       Promise.all(
@@ -61,7 +65,7 @@ export default function App() {
           ),
         ),
       ),
-    PLAN_POLL_MS,
+    trackRefreshMs,
     [idsKey],
   );
 
@@ -84,6 +88,16 @@ export default function App() {
   }, [tracks.data, minute]);
 
   const selected = satellites.find((s) => s.noradId === selectedId);
+  // What is actually drawn for the selected satellite, so the legend never lies.
+  const trackSpan = useMemo(() => {
+    const t = tracks.data?.find((x) => x.noradId === selectedId);
+    if (!t?.points.length) return undefined;
+    const cut = minute * 60_000;
+    return {
+      pastMin: Math.max(0, (cut - Date.parse(t.points[0]!.time)) / 60_000),
+      futureMin: Math.max(0, (Date.parse(t.points[t.points.length - 1]!.time) - cut) / 60_000),
+    };
+  }, [tracks.data, selectedId, minute]);
   const selectedTrack = tracks.data?.find((t) => t.noradId === selectedId);
   const planStart = passes.data ? new Date(passes.data.start) : new Date(now.getTime() - PLAN_PAST_H * 3600_000);
   const planEnd = passes.data ? new Date(passes.data.end) : new Date(planStart.getTime() + PLAN_HOURS * 3600_000);
@@ -119,6 +133,7 @@ export default function App() {
               value={operator}
               onChange={(e) => setOperator(e.target.value.trim())}
               list="operators"
+              id="operator-input"
               size={8}
               aria-label="Operator name"
             />
@@ -164,6 +179,8 @@ export default function App() {
           selectedId={selectedId}
           onSelect={setSelectedId}
           now={now}
+          warnHours={limits.data?.tleWarnHours}
+          staleHours={limits.data?.tleStaleHours}
         />
         {selected && (
           <section className="details" aria-label="Selected satellite details">
@@ -195,6 +212,9 @@ export default function App() {
           selectedId={selectedId}
           onSelect={setSelectedId}
           now={now}
+          trackSpan={trackSpan}
+          tleWarnHours={limits.data?.tleWarnHours}
+          tleStaleHours={limits.data?.tleStaleHours}
         />
 
         <section className="panel timeline-panel">

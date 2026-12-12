@@ -1,4 +1,4 @@
-.PHONY: dev-api dev-api-live demo dev-web test test-api test-web build docker
+.PHONY: dev-api dev-api-live demo dev-web test test-api test-web e2e build docker
 
 dev-api:          ## run the Go API on :8080 (demo data)
 	cd backend && go run ./cmd/server
@@ -19,6 +19,9 @@ test-api:
 
 test-web:
 	cd frontend && npm run typecheck && npm test
+
+e2e:              ## browser test of the main workflow (builds the UI, starts the API on :8090)
+	cd frontend && npm run build && npx playwright test
 
 build:
 	cd frontend && npm run build

@@ -26,6 +26,8 @@ export interface Limits {
   minImagingSec: number;
   maxImagingSec: number;
   commandLeadTimeSec: number;
+  tleWarnHours: number;
+  tleStaleHours: number;
 }
 
 export interface Opportunity {
@@ -98,6 +100,8 @@ export interface PlanSummary {
   registeredAt?: string;
   registrationId?: string;
   commandChecksum?: string;
+  /** Latest registration time (shortly before the first uplink pass). */
+  registerBy?: string;
 }
 
 export interface PlanView extends PlanSummary {

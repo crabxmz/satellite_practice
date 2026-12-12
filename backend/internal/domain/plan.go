@@ -15,7 +15,32 @@ var (
 	ErrInvalidState = errors.New("action not allowed in current plan state")
 	// ErrFourEyes means the approver also edited the plan.
 	ErrFourEyes = errors.New("four-eyes rule: approver must not have edited this revision")
+	// ErrRegistrationWindowClosed means the first uplink pass is too close
+	// (or over), so the sequence can no longer reach the spacecraft.
+	ErrRegistrationWindowClosed = errors.New("registration window closed")
+	// ErrRegistrationRejected means the control system refused the sequence.
+	ErrRegistrationRejected = errors.New("control system rejected the sequence")
 )
+
+// RegistrationLead is how long before its first uplink pass a sequence must
+// be registered, so the ground station can load it.
+const RegistrationLead = 2 * time.Minute
+
+// RegisterBy is the latest time the plan can be registered: shortly before
+// its first uncommitted uplink pass starts. It is zero when the plan has no
+// uplink.
+func (p Plan) RegisterBy() time.Time {
+	var first time.Time
+	for _, a := range p.Activities {
+		if a.Type == ActivityUplink && !a.Locked && (first.IsZero() || a.Start.Before(first)) {
+			first = a.Start
+		}
+	}
+	if first.IsZero() {
+		return first
+	}
+	return first.Add(-RegistrationLead)
+}
 
 // ActivityType is what a satellite does during an activity.
 type ActivityType string
@@ -244,6 +269,21 @@ func (p *Plan) MarkRegistered(actor string, now time.Time, registrationID string
 	p.Version++
 	p.Audit = append(p.Audit, AuditEntry{Time: now, Actor: actor, Action: "registered", Detail: "control system id " + registrationID, Version: p.Version})
 	return nil
+}
+
+// RegistrationBlockedError carries validation errors found when re-checking
+// an approved plan just before registration (e.g. another plan was registered
+// in between, or new orbit data arrived).
+type RegistrationBlockedError struct{ Issues []Issue }
+
+func (e *RegistrationBlockedError) Error() string {
+	n := 0
+	for _, i := range e.Issues {
+		if i.Severity == SeverityError {
+			n++
+		}
+	}
+	return fmt.Sprintf("plan no longer valid: %d error(s) found when re-checking before registration; revise it", n)
 }
 
 // ApprovalBlockedError carries the validation errors that prevent approval.

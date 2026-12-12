@@ -11,3 +11,5 @@ coverage.out
 # misc
 .DS_Store
 .env
+frontend/test-results/
+frontend/playwright-report/

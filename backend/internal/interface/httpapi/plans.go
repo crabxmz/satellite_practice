@@ -346,7 +346,17 @@ func (h *planHandlers) respondView(w http.ResponseWriter, r *http.Request, v use
 // else, 422 → show the blocking issues.
 func (h *planHandlers) failPlan(w http.ResponseWriter, r *http.Request, err error) {
 	var blocked *domain.ApprovalBlockedError
+	var regBlocked *domain.RegistrationBlockedError
 	switch {
+	case errors.Is(err, domain.ErrRegistrationWindowClosed):
+		writeError(w, http.StatusConflict, "registration_window_closed", err.Error())
+	case errors.Is(err, domain.ErrRegistrationRejected):
+		writeError(w, http.StatusUnprocessableEntity, "registration_rejected", err.Error())
+	case errors.As(err, &regBlocked):
+		writeJSON(w, http.StatusUnprocessableEntity, approvalBlockedDTO{
+			Error:  errorBody{Code: "registration_blocked", Message: err.Error()},
+			Issues: toIssues(regBlocked.Issues),
+		})
 	case errors.Is(err, domain.ErrVersionConflict):
 		writeError(w, http.StatusConflict, "version_conflict", err.Error())
 	case errors.Is(err, domain.ErrFourEyes):

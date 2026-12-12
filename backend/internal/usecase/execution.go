@@ -218,3 +218,40 @@ func (p *Planner) ApplyOrbitUpdate(ctx context.Context, actor string, satID int,
 	}
 	return moved, nil
 }
+
+// externalCommitments returns activities of other registered plans that are
+// still ahead and overlap this plan's window. Plans in the same revision
+// lineage are excluded: a revision replaces its ancestors when registered.
+func (p *Planner) externalCommitments(ctx context.Context, plan domain.Plan, now time.Time) ([]domain.ExternalActivity, error) {
+	all, err := p.plans.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[string]domain.Plan, len(all))
+	for _, q := range all {
+		byID[q.ID] = q
+	}
+	root := func(q domain.Plan) string {
+		for i := 0; i < 50 && q.ParentID != ""; i++ {
+			parent, ok := byID[q.ParentID]
+			if !ok {
+				break
+			}
+			q = parent
+		}
+		return q.ID
+	}
+	mine := root(plan)
+	var out []domain.ExternalActivity
+	for _, q := range all {
+		if q.ID == plan.ID || q.Status != domain.PlanRegistered || root(q) == mine {
+			continue
+		}
+		for _, a := range q.Activities {
+			if a.End.After(now) && a.End.After(plan.Start) && a.Start.Before(plan.End) {
+				out = append(out, domain.ExternalActivity{PlanID: q.ID, Activity: a})
+			}
+		}
+	}
+	return out, nil
+}

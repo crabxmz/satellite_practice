@@ -4,7 +4,7 @@ import { ApiError, api } from "../api/client";
 import type { Activity, Change, CommandSequence, NewActivity, Opportunity, PlanView, Proposal } from "../api/planTypes";
 import { usePolling } from "../hooks/usePolling";
 import { satelliteColor, type RGB } from "../lib/colors";
-import { utcDateTime } from "../lib/format";
+import { formatDuration, utcDateTime } from "../lib/format";
 import { simNowMs } from "../lib/clock";
 import { Inspector } from "./Inspector";
 import { OrderPanel } from "./OrderPanel";
@@ -117,7 +117,7 @@ export function PlanWorkspace({ operator, now, focusPlanId }: Props) {
   const { view, setView, setSpan, pan, reveal, spanHours } = useTimelineView(plan);
 
   // --- derived ---------------------------------------------------------------
-  const actions = planActions(plan, operator);
+  const actions = planActions(plan, operator, now);
   const satellites: TimelineSatellite[] = useMemo(
     () => (fleetQ.data ?? []).map((s, i) => ({ id: s.noradId, name: s.name, color: satelliteColor(i) })),
     [fleetQ.data],
@@ -142,7 +142,7 @@ export function PlanWorkspace({ operator, now, focusPlanId }: Props) {
       if (err instanceof ApiError && err.code === "version_conflict" && plan) {
         await load(plan.id, false);
         setNotice({ kind: "info", text: "Someone else changed this plan first. The latest version is loaded; please re-apply your change." });
-      } else if (err instanceof ApiError && err.code === "approval_blocked") {
+      } else if (err instanceof ApiError && (err.code === "approval_blocked" || err.code === "registration_blocked")) {
         setTab("issues");
         setNotice({ kind: "error", text: err.message });
       } else {
@@ -333,7 +333,27 @@ export function PlanWorkspace({ operator, now, focusPlanId }: Props) {
               <ActionButton label="Revise" state={actions.revise} busy={busy} onClick={revise} />
             </div>
           )}
-          {plan && !actions.approve.enabled && plan.status === "draft" && <p className="gate-hint">Approval: {actions.approve.reason}</p>}
+          {plan && actions.approve.fourEyes && (
+            <div className="review-callout" role="status">
+              <span>
+                <strong>Ready for review.</strong> You ({operator}) edited this revision, so a <strong>different operator</strong> must approve it
+                (four-eyes rule). Approval unlocks <em>Register to SCS</em>.
+              </span>
+              <button type="button" className="btn small" onClick={() => document.getElementById("operator-input")?.focus()}>
+                Switch operator
+              </button>
+            </div>
+          )}
+          {plan && !actions.approve.enabled && !actions.approve.fourEyes && plan.status === "draft" && (
+            <p className="gate-hint">Approval: {actions.approve.reason}</p>
+          )}
+          {plan?.status === "approved" && plan.registerBy && (
+            <p className={`gate-hint${actions.register.enabled ? "" : " closed"}`}>
+              {actions.register.enabled
+                ? `Register by ${utcDateTime(plan.registerBy)} (${formatDuration((Date.parse(plan.registerBy) - now.getTime()) / 1000)} left): the first uplink pass needs the sequence loaded.`
+                : actions.register.reason}
+            </p>
+          )}
           {notice && (
             <div className={`notice ${notice.kind}`} role={notice.kind === "error" ? "alert" : "status"}>
               <span>{notice.text}</span>

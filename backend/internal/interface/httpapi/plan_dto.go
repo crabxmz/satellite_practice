@@ -33,6 +33,8 @@ type limitsDTO struct {
 	MinImagingSec         float64            `json:"minImagingSec"`
 	MaxImagingSec         float64            `json:"maxImagingSec"`
 	CommandLeadTimeSec    float64            `json:"commandLeadTimeSec"`
+	TLEWarnHours          float64            `json:"tleWarnHours"`
+	TLEStaleHours         float64            `json:"tleStaleHours"`
 }
 
 type opportunityDTO struct {
@@ -107,6 +109,9 @@ type planSummaryDTO struct {
 	RegisteredAt   *time.Time `json:"registeredAt,omitempty"`
 	RegistrationID string     `json:"registrationId,omitempty"`
 	Checksum       string     `json:"commandChecksum,omitempty"`
+	// RegisterBy is the deadline for registration (shortly before the first
+	// uplink pass). Absent when the plan has no uplink.
+	RegisterBy *time.Time `json:"registerBy,omitempty"`
 }
 
 type planViewDTO struct {
@@ -184,6 +189,7 @@ func toLimits(l domain.SpacecraftLimits) limitsDTO {
 		MaxImagingSecPerOrbit: l.MaxImagingSecPerOrbit, MinIncidenceDeg: l.MinIncidenceDeg, MaxIncidenceDeg: l.MaxIncidenceDeg,
 		SlewMarginSec: l.SlewMargin.Seconds(), MinImagingSec: l.MinImaging.Seconds(), MaxImagingSec: l.MaxImaging.Seconds(),
 		CommandLeadTimeSec: l.CommandLeadTime.Seconds(),
+		TLEWarnHours:       l.TLEWarnAge.Hours(), TLEStaleHours: l.MaxTLEAge.Hours(),
 	}
 }
 
@@ -229,7 +235,7 @@ func toPlanSummary(p domain.Plan) planSummaryDTO {
 		CreatedBy: p.CreatedBy, CreatedAt: p.CreatedAt, UpdatedBy: p.UpdatedBy, UpdatedAt: p.UpdatedAt, Contributors: contributors,
 		ApprovedBy: p.ApprovedBy, ApprovedAt: timePtr(p.ApprovedAt),
 		RegisteredBy: p.RegisteredBy, RegisteredAt: timePtr(p.RegisteredAt), RegistrationID: p.RegistrationID,
-		Checksum: p.CommandChecksum,
+		Checksum: p.CommandChecksum, RegisterBy: timePtr(p.RegisterBy()),
 	}
 }
 

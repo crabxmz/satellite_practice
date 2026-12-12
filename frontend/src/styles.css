@@ -424,3 +424,15 @@ button.link:hover { text-decoration: underline; }
 .batch-detail { font-size: 10.5px; color: #fca5a5; white-space: normal; margin-top: 2px; }
 .wide-table { overflow-x: auto; }
 .cmd-table.batches td, .cmd-table.batches th { padding: 3px 5px; }
+
+/* ---------------------------------------------------------------- monitor fixes */
+.bad { color: var(--bad); font-weight: 600; }
+.legend-ring { display: inline-block; width: 10px; height: 10px; border: 2px solid #fbbf24; border-radius: 50%; }
+.map .offscreen {
+  position: absolute; transform: translate(-50%, -50%); z-index: 2;
+  font: inherit; font-size: 11.5px; font-weight: 600; color: var(--text);
+  background: rgba(11, 18, 32, 0.9); border: 1px solid var(--accent); border-radius: 999px; padding: 3px 10px; cursor: pointer; white-space: nowrap;
+}
+.map .offscreen .arrow { display: inline-block; color: var(--accent); }
+.review-callout { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 12.5px; padding: 8px 12px; border-radius: 6px; border: 1px solid #1b7bb0; background: #08263a; color: #cfe8f7; }
+.gate-hint.closed { color: var(--bad); }

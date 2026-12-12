@@ -43,7 +43,8 @@ describe("PlanWorkspace", () => {
     render(<PlanWorkspace operator="alice" now={new Date("2026-12-10T08:00:00Z")} />);
     const approve = await screen.findByRole("button", { name: "Approve" });
     expect(approve).toBeDisabled();
-    expect(screen.getByText(/Four-eyes rule/)).toBeInTheDocument();
+    expect(screen.getByText(/four-eyes rule/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Switch operator" })).toBeInTheDocument();
   });
 
   it("approves as a second operator, sending the version it reviewed", async () => {

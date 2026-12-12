@@ -140,9 +140,11 @@ and validation always agree with the server. It never uses the browser's clock.
 | `incidence_out_of_range` / `target_not_visible` | error | SAR needs 15°–45° incidence for the whole acquisition |
 | `imaging_duration`, `duty_cycle_exceeded`, `storage_overflow` | error | 10–60 s acquisitions; ≤ 120 s imaging per orbit; 64 GB recorder |
 | `too_late_to_command` | error | New draft activities need ≥ 10 min of lead time |
+| `conflicts_with_registered_plan` / `antenna_booked` | error | Another **registered plan** already commands the satellite or books the antenna (also re-checked at registration) |
 | `committed_contact_at_risk` | warning | Locked contact during an outage |
 | `empty_uplink`, `empty_downlink`, `short_downlink` | warning | Wasted contact time |
-| `storage_high`, `data_not_downlinked`, `stale_orbit_data` | warning | Recorder above 80 %, data left on board, TLE older than 72 h |
+| `storage_high`, `data_not_downlinked` | warning | Recorder above 80 %, data left on board |
+| `aging_orbit_data` / `stale_orbit_data` | warning | TLE older than 24 h / 72 h (thresholds served by `/limits`; amber and red in the Monitor view) |
 
 ### Safety design
 
@@ -156,6 +158,8 @@ and validation always agree with the server. It never uses the browser's clock.
 | Double commanding after replanning | Committed and on-board activities are locked; supersede keeps them and cancels the rest |
 | Corrupted sequences | SHA-256 checked at approval, at registration, and by the control system |
 | Retries | Registration is idempotent per (plan, checksum), even after the commands' times have passed |
+| Two plans commanding one satellite | Validation treats other registered plans as fixed commitments (except plans in the same revision lineage); approval and registration both re-check |
+| Approval going stale | Approved plans show a "register by" deadline (2 min before the first uplink pass); after it, Register is disabled with a pointer to Revise and the API returns `registration_window_closed` |
 | Automation surprises | Proposals only; nothing changes until a person accepts |
 | Traceability | Append-only audit log per plan, plus a telemetry event log per registration |
 
@@ -209,8 +213,8 @@ Errors use `{"error":{"code","message"}}`:
 | 400 | `bad_request` |
 | 403 | `four_eyes` |
 | 404 | `not_found` |
-| 409 | `version_conflict`, `invalid_state` |
-| 422 | `approval_blocked`, with `issues[]` |
+| 409 | `version_conflict`, `invalid_state`, `registration_window_closed` |
+| 422 | `approval_blocked` / `registration_blocked` (with `issues[]`), `registration_rejected` |
 
 ## Running it
 
@@ -236,6 +240,7 @@ executing, and a **draft** "Next-day plan". Things to try:
 
 ```bash
 make test               # go vet + go test -race, then tsc + vitest
+make e2e                # Playwright: complete plan → four-eyes approve → register → Operations
 ```
 
 | Env var | Default | Meaning |
@@ -258,6 +263,10 @@ make test               # go vet + go test -race, then tsc + vitest
     revision; **an orbit update invalidating a registered plan**; on-board work
     staying committed in a revision.
   - The HTTP contract for every endpoint and error code.
+- **Browser end-to-end** (`frontend/e2e`, runs in CI): the most frequent
+  workflow against the real Go server, from finishing a draft with
+  auto-scheduled contacts, through four-eyes approval and registration, to
+  seeing it in Operations.
 - **Frontend** (56 tests): simulation clock sync; action rules; timeline
   rendering, drag and keyboard; locked and executed bars; inspector; Operations
   view (attention first, one-click recovery, event filter, outage injection);

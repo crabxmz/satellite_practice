@@ -41,6 +41,7 @@ type SpacecraftLimits struct {
 	MinUplink             time.Duration // command load + verification
 	UplinkMargin          time.Duration // batch must be on board this long before its first command
 	CommandLeadTime       time.Duration // commands must be uplinked this long before execution
+	TLEWarnAge            time.Duration // elements this old: predictions are degrading
 	MaxTLEAge             time.Duration // older elements make geometry checks unreliable
 }
 
@@ -60,6 +61,7 @@ func DefaultLimits() SpacecraftLimits {
 		MinUplink:             90 * time.Second,
 		UplinkMargin:          2 * time.Minute,
 		CommandLeadTime:       10 * time.Minute,
+		TLEWarnAge:            24 * time.Hour,
 		MaxTLEAge:             72 * time.Hour,
 	}
 }
@@ -84,6 +86,15 @@ type ValidationInput struct {
 	Contacts   []Pass
 	Incidence  map[string]IncidenceRange // by imaging activity ID
 	Outages    []Outage
+	// External are activities of other registered plans: commitments this
+	// plan must not collide with (same satellite or same antenna).
+	External []ExternalActivity
+}
+
+// ExternalActivity is an activity owned by another registered plan.
+type ExternalActivity struct {
+	PlanID string
+	Activity
 }
 
 // Outage is a period when a ground station cannot be used (maintenance,
@@ -142,6 +153,7 @@ func Validate(in ValidationInput) ValidationReport {
 	}
 	v.checkOrbitDataAge(acts)
 	v.checkOutages(acts)
+	v.checkExternal(acts)
 	v.checkUplinkCoverage(acts)
 	v.checkOverlaps(acts)
 	v.checkAntennaConflicts(acts)
@@ -272,9 +284,40 @@ func (v *validator) checkOrbitDataAge(acts []Activity) {
 		if !ok || v.in.Limits.MaxTLEAge == 0 {
 			continue
 		}
-		if age := v.in.Now.Sub(sat.Epoch); age > v.in.Limits.MaxTLEAge {
+		switch age := v.in.Now.Sub(sat.Epoch); {
+		case age > v.in.Limits.MaxTLEAge:
 			v.add(SeverityWarning, "stale_orbit_data", bySat[id],
 				"%s orbit elements are %.1f days old; refresh them before approving", sat.Name, age.Hours()/24)
+		case v.in.Limits.TLEWarnAge > 0 && age > v.in.Limits.TLEWarnAge:
+			v.add(SeverityWarning, "aging_orbit_data", bySat[id],
+				"%s orbit elements are %.0f h old; acquisition timing and contact windows may be off by seconds", sat.Name, age.Hours())
+		}
+	}
+}
+
+// checkExternal: another registered plan already commands the satellite or
+// books the antenna. Without this check two plans could both be approved and
+// registered, and the spacecraft would receive conflicting commands.
+func (v *validator) checkExternal(acts []Activity) {
+	for _, a := range acts {
+		if a.Locked {
+			continue
+		}
+		for _, x := range v.in.External {
+			b := x.Activity
+			switch {
+			case b.SatelliteID == a.SatelliteID && !CanShareTime(a, b) && a.Overlaps(b, v.in.Limits.SlewMargin):
+				v.add(SeverityError, "conflicts_with_registered_plan", []string{a.ID},
+					"%s already has a %s at %s–%s in registered plan %s", v.in.Satellites[a.SatelliteID].Name, b.Type,
+					b.Start.Format("15:04:05Z"), b.End.Format("15:04:05Z"), x.PlanID)
+			case a.IsGroundContact() && b.IsGroundContact() && a.StationID == b.StationID && a.SatelliteID != b.SatelliteID && a.Overlaps(b, 0):
+				v.add(SeverityError, "antenna_booked", []string{a.ID},
+					"%s antenna is booked %s–%s for %s by registered plan %s", v.in.Stations[a.StationID].Name,
+					b.Start.Format("15:04:05Z"), b.End.Format("15:04:05Z"), v.in.Satellites[b.SatelliteID].Name, x.PlanID)
+			default:
+				continue
+			}
+			break
 		}
 	}
 }

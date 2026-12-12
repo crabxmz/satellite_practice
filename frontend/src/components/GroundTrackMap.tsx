@@ -1,6 +1,6 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import DeckGL from "@deck.gl/react";
-import { MapView, type PickingInfo } from "@deck.gl/core";
+import { MapView, WebMercatorViewport, type PickingInfo } from "@deck.gl/core";
 import { GeoJsonLayer, PathLayer, PolygonLayer, ScatterplotLayer, TextLayer } from "@deck.gl/layers";
 import { feature } from "topojson-client";
 import type { Topology, GeometryCollection } from "topojson-specification";
@@ -15,7 +15,10 @@ import { formatLat, formatLon } from "../lib/format";
 const topo = landTopo as unknown as Topology<{ land: GeometryCollection }>;
 const LAND = feature(topo, topo.objects.land) as unknown as FeatureCollection;
 const GRATICULE = graticule(30);
-const MAP_VIEW = new MapView({ repeat: true });
+// One copy of the world only. A repeated world draws every satellite and
+// track twice whenever more than 360° of longitude fits on screen.
+const MAP_VIEW = new MapView({ repeat: false });
+const MAX_LAT = 85.05; // Web Mercator limit
 
 export interface TrackSegments {
   past: LonLat[][];
@@ -34,15 +37,64 @@ interface Props {
   selectedId: number | undefined;
   onSelect: (noradId: number) => void;
   now: Date;
+  /** Time span actually drawn for the selected satellite, for an honest legend. */
+  trackSpan?: { pastMin: number; futureMin: number };
+  /** TLE age thresholds (hours): amber when older than warn, red when older than stale. */
+  tleWarnHours?: number;
+  tleStaleHours?: number;
 }
 
 type Pickable = { kind: "sat"; item: MapSatellite } | { kind: "station"; item: GroundStation };
 
-// repeat: true wraps the world horizontally, so the map fills wide screens
-// without empty space at the sides.
-const INITIAL_VIEW = { longitude: 30, latitude: 0, zoom: 0.55, minZoom: 0.3, maxZoom: 6 };
+interface ViewState {
+  longitude: number;
+  latitude: number;
+  zoom: number;
+}
 
-export function GroundTrackMap({ satellites, tracks, stations, selectedId, onSelect, now }: Props) {
+/** Zoom at which the whole world exactly fills the map width. */
+export const fitZoom = (width: number) => Math.log2(Math.max(width, 256) / 512);
+
+const mercY = (lat: number) => Math.log(Math.tan(Math.PI / 4 + (lat * Math.PI) / 360));
+const mercLat = (y: number) => (Math.atan(Math.sinh(y)) * 360) / Math.PI;
+
+/**
+ * Keeps the camera inside the single world: no zooming out past full width,
+ * no panning past the antimeridian or beyond the Mercator poles.
+ */
+export function clampView(v: ViewState, width: number, height: number): ViewState {
+  const zoom = Math.min(6, Math.max(fitZoom(width), v.zoom));
+  const worldPx = 512 * 2 ** zoom;
+  const halfLon = (width / 2 / worldPx) * 360;
+  const longitude = halfLon >= 180 ? 0 : Math.min(180 - halfLon, Math.max(-180 + halfLon, v.longitude));
+  const halfY = (height / 2 / worldPx) * 2 * Math.PI; // in Mercator radians
+  const limit = mercY(MAX_LAT) - halfY;
+  const latitude = limit <= 0 ? 0 : mercLat(Math.min(limit, Math.max(-limit, mercY(v.latitude))));
+  return { longitude, latitude, zoom };
+}
+
+function useSize<E extends HTMLElement>() {
+  const ref = useRef<E>(null);
+  const [size, setSize] = useState({ width: 1000, height: 500 });
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(([e]) => e && e.contentRect.width > 0 && setSize({ width: e.contentRect.width, height: e.contentRect.height }));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  return [ref, size] as const;
+}
+
+const fmtSpan = (min: number) => (min >= 90 ? `${Math.floor(min / 60)} h ${String(Math.round(min % 60)).padStart(2, "0")} min` : `${Math.round(min)} min`);
+
+export function GroundTrackMap({ satellites, tracks, stations, selectedId, onSelect, now, trackSpan, tleWarnHours = 24, tleStaleHours = 72 }: Props) {
+  const [ref, size] = useSize<HTMLDivElement>();
+  const [viewState, setViewState] = useState<ViewState>({ longitude: 0, latitude: 0, zoom: 0 });
+  // Fit the world to the width on first layout and whenever the map resizes.
+  useEffect(() => setViewState((v) => clampView(v, size.width, size.height)), [size.width, size.height]);
+  const tleColor = (s: Satellite): [number, number, number] | undefined =>
+    s.tleAgeHours > tleStaleHours ? [239, 68, 68] : s.tleAgeHours > tleWarnHours ? [251, 191, 36] : undefined;
   const selected = satellites.find((s) => s.sat.noradId === selectedId);
   const altKm = selected?.sat.position.altKm ?? 560;
 
@@ -143,18 +195,19 @@ export function GroundTrackMap({ satellites, tracks, stations, selectedId, onSel
         getRadius: (s) => (s.sat.noradId === selectedId ? 8 : 6),
         radiusUnits: "pixels",
         getFillColor: (s) => [...s.color, dim(s.sat.noradId) ? 120 : 255] as [number, number, number, number],
-        getLineColor: [255, 255, 255],
-        getLineWidth: (s) => (s.sat.noradId === selectedId ? 2 : 0),
+        // Selected: white ring. Aging/stale orbit data: amber/red ring.
+        getLineColor: (s) => tleColor(s.sat) ?? [255, 255, 255],
+        getLineWidth: (s) => (tleColor(s.sat) ? 2.5 : s.sat.noradId === selectedId ? 2 : 0),
         stroked: true,
         lineWidthUnits: "pixels",
         onClick: (info) => info.object && onSelect(info.object.sat.noradId),
-        updateTriggers: { getRadius: [selectedId], getFillColor: [selectedId], getLineWidth: [selectedId] },
+        updateTriggers: { getRadius: [selectedId], getFillColor: [selectedId], getLineWidth: [selectedId, tleWarnHours, tleStaleHours], getLineColor: [tleWarnHours, tleStaleHours] },
       }),
       new TextLayer<MapSatellite>({
         id: "satellite-labels",
         data: satellites,
         getPosition: (s) => [s.sat.position.lon, s.sat.position.lat],
-        getText: (s) => s.sat.name,
+        getText: (s) => (tleColor(s.sat) ? `${s.sat.name} ⚠` : s.sat.name),
         getSize: 12,
         getColor: (s) => [...s.color, dim(s.sat.noradId) ? 140 : 255] as [number, number, number, number],
         getPixelOffset: [0, -16],
@@ -163,7 +216,21 @@ export function GroundTrackMap({ satellites, tracks, stations, selectedId, onSel
         updateTriggers: { getColor: [selectedId] },
       }),
     ];
-  }, [satellites, tracks, stations, selectedId, onSelect, altKm, night]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [satellites, tracks, stations, selectedId, onSelect, altKm, night, tleWarnHours, tleStaleHours]);
+
+  // Where is the selected satellite on screen? If it is outside the view
+  // (often near the poles), point to it from the edge.
+  const offscreen = useMemo(() => {
+    if (!selected) return undefined;
+    const vp = new WebMercatorViewport({ width: size.width, height: size.height, ...viewState });
+    const lat = Math.max(-MAX_LAT, Math.min(MAX_LAT, selected.sat.position.lat));
+    const [x, y] = vp.project([selected.sat.position.lon, lat]) as [number, number];
+    const m = 8;
+    if (x >= m && x <= size.width - m && y >= m && y <= size.height - m) return undefined;
+    const angle = (Math.atan2(y - size.height / 2, x - size.width / 2) * 180) / Math.PI;
+    return { x: Math.min(size.width - 70, Math.max(70, x)), y: Math.min(size.height - 18, Math.max(18, y)), angle };
+  }, [selected, viewState, size]);
 
   const getTooltip = (info: PickingInfo) => {
     if (!info.object || !info.layer) return null;
@@ -175,7 +242,7 @@ export function GroundTrackMap({ satellites, tracks, stations, selectedId, onSel
     if (picked.kind === "sat") {
       const p = picked.item.sat.position;
       return {
-        text: `${picked.item.sat.name} (${picked.item.sat.noradId})\n${formatLat(p.lat)} ${formatLon(p.lon)}\nAlt ${p.altKm.toFixed(1)} km · ${p.speedKmS?.toFixed(2) ?? "–"} km/s`,
+        text: `${picked.item.sat.name} (${picked.item.sat.noradId})\n${formatLat(p.lat)} ${formatLon(p.lon)}\nAlt ${p.altKm.toFixed(1)} km · ${p.speedKmS?.toFixed(2) ?? "–"} km/s\nTLE age ${picked.item.sat.tleAgeHours.toFixed(1)} h${tleColor(picked.item.sat) ? " ⚠" : ""}`,
         style,
       };
     }
@@ -187,18 +254,35 @@ export function GroundTrackMap({ satellites, tracks, stations, selectedId, onSel
   };
 
   return (
-    <div className="map" data-testid="ground-track-map">
+    <div className="map" data-testid="ground-track-map" ref={ref}>
       <DeckGL
         views={MAP_VIEW}
-        initialViewState={INITIAL_VIEW}
+        viewState={viewState}
+        onViewStateChange={({ viewState: v }) => setViewState(clampView(v as ViewState, size.width, size.height))}
         controller={{ dragRotate: false }}
         layers={layers}
         getTooltip={getTooltip}
         getCursor={({ isHovering }) => (isHovering ? "pointer" : "grab")}
       />
+      {offscreen && selected && (
+        <button
+          type="button"
+          className="offscreen"
+          style={{ left: offscreen.x, top: offscreen.y }}
+          onClick={() => setViewState((v) => clampView({ ...v, longitude: selected.sat.position.lon, latitude: selected.sat.position.lat }, size.width, size.height))}
+          title="Selected satellite is outside the view: click to centre it"
+        >
+          <span className="arrow" style={{ transform: `rotate(${offscreen.angle}deg)` }}>➜</span> {selected.sat.name} {formatLat(selected.sat.position.lat)}
+        </button>
+      )}
       <div className="map-legend">
-        <span><i className="legend-line" /> next 2.5 h</span>
-        <span><i className="legend-line faded" /> last 45 min</span>
+        {trackSpan && (
+          <>
+            <span><i className="legend-line" /> next {fmtSpan(trackSpan.futureMin)}</span>
+            <span><i className="legend-line faded" /> last {fmtSpan(trackSpan.pastMin)}</span>
+          </>
+        )}
+        <span><i className="legend-ring" /> TLE &gt; {tleWarnHours} h</span>
         <span><i className="legend-circle" /> station visibility ({altKm.toFixed(0)} km, ≥5°)</span>
         <span><i className="legend-night" /> night</span>
       </div>
