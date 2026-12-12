@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -49,15 +50,23 @@ type RegistrationRequest struct {
 // sequences, uplinks them in the scheduled passes and reports what the
 // spacecraft acknowledged and executed.
 type ControlSystem interface {
+	// Register queues a sequence. It is idempotent per (plan, checksum) and
+	// returns domain.ErrControlSystemUnavailable on transient failure.
 	Register(ctx context.Context, req RegistrationRequest) (registrationID string, err error)
 	Status(ctx context.Context, registrationID string) (domain.ExecutionStatus, error)
+	// Lookup finds an earlier registration of the same plan and checksum,
+	// used to resolve outbox entries after a crash or outage.
+	Lookup(ctx context.Context, planID, checksum string) (registrationID string, found bool, err error)
+	// Spacecraft reports the latest telemetry summary per satellite.
+	Spacecraft(ctx context.Context, satellites []int) ([]domain.SpacecraftState, error)
 }
 
-// OutageRepository stores ground station unavailability.
-type OutageRepository interface {
-	List(ctx context.Context) ([]domain.Outage, error)
-	Add(ctx context.Context, o domain.Outage) (domain.Outage, error)
-	Remove(ctx context.Context, id string) error
+// FaultRepository is the operations fault log.
+type FaultRepository interface {
+	List(ctx context.Context) ([]domain.Fault, error)
+	Get(ctx context.Context, id string) (domain.Fault, error)
+	Add(ctx context.Context, f domain.Fault) (domain.Fault, error)
+	Resolve(ctx context.Context, id, by string, at time.Time) (domain.Fault, error)
 }
 
 // ElementsWriter is implemented by satellite repositories that accept new
@@ -72,14 +81,16 @@ type Planner struct {
 	targets TargetRepository
 	plans   PlanRepository
 	control ControlSystem
-	outages OutageRepository
+	faults  FaultRepository
+	commit  sync.Mutex // serialises registrations: see Register
+	alerts  alertLog
 	limits  domain.SpacecraftLimits
 	newID   func() string
 }
 
 // NewPlanner builds the planning service on top of the tracking service.
-func NewPlanner(svc *Service, targets TargetRepository, plans PlanRepository, control ControlSystem, outages OutageRepository, limits domain.SpacecraftLimits) *Planner {
-	return &Planner{Service: svc, targets: targets, plans: plans, control: control, outages: outages, limits: limits, newID: randomID}
+func NewPlanner(svc *Service, targets TargetRepository, plans PlanRepository, control ControlSystem, faults FaultRepository, limits domain.SpacecraftLimits) *Planner {
+	return &Planner{Service: svc, targets: targets, plans: plans, control: control, faults: faults, limits: limits, newID: randomID}
 }
 
 func randomID() string {
@@ -319,8 +330,24 @@ func (p *Planner) validationInput(ctx context.Context, plan domain.Plan) (domain
 	if in.Contacts, err = p.PredictPasses(ctx, PassRequest{Start: plan.Start, Duration: plan.End.Sub(plan.Start)}); err != nil {
 		return in, err
 	}
-	if in.Outages, err = p.outages.List(ctx); err != nil {
+	if in.Faults, err = p.faults.List(ctx); err != nil {
 		return in, err
+	}
+	in.Outages = domain.OutagesOf(in.Faults)
+	// A draft that starts now inherits the recorder fill from telemetry.
+	if plan.Status == domain.PlanDraft && plan.Start.Before(in.Now.Add(2*time.Hour)) {
+		ids := make([]int, 0, len(sats))
+		for _, s := range sats {
+			ids = append(ids, s.NoradID)
+		}
+		if states, err := p.control.Spacecraft(ctx, ids); err == nil {
+			in.InitialStorageMB = map[int]float64{}
+			for _, st := range states {
+				if st.StorageMB > 0 {
+					in.InitialStorageMB[st.SatelliteID] = st.StorageMB
+				}
+			}
+		}
 	}
 	if in.External, err = p.externalCommitments(ctx, plan, in.Now); err != nil {
 		return in, err
@@ -668,7 +695,21 @@ func (p *Planner) ProposeContacts(ctx context.Context, planID string) ([]Proposa
 	return proposals, nil
 }
 
-func conflicts(acts []domain.Activity, cand domain.Activity, slew time.Duration, outages []domain.Outage) bool {
+func conflicts(acts []domain.Activity, cand domain.Activity, slew time.Duration, outages []domain.Outage, faults ...domain.Fault) bool {
+	// Avoid contacts that a known fault will spoil.
+	for _, k := range []domain.FaultKind{domain.FaultSafeMode, domain.FaultUplinkLoss, domain.FaultSCSOutage, domain.FaultDownlinkDegraded} {
+		if k == domain.FaultUplinkLoss || k == domain.FaultSCSOutage {
+			if cand.Type != domain.ActivityUplink {
+				continue
+			}
+		}
+		if k == domain.FaultDownlinkDegraded && cand.Type != domain.ActivityDownlink {
+			continue
+		}
+		if _, hit := domain.FaultsDuring(faults, k, cand.SatelliteID, cand.StationID, cand.Start, cand.End); hit {
+			return true
+		}
+	}
 	for _, a := range acts {
 		if a.SatelliteID == cand.SatelliteID && !domain.CanShareTime(a, cand) && a.Overlaps(cand, slew) {
 			return true
@@ -747,10 +788,26 @@ func (p *Planner) Approve(ctx context.Context, actor, planID string, version int
 // Register sends the approved command sequence to the satellite control
 // system. When a revision is registered, the plan it replaces is marked
 // superseded.
+//
+// Registrations are serialised. Checking a plan against the other registered
+// plans and committing it must be one atomic step; otherwise two
+// conflicting plans can both pass the check while the first is still talking
+// to the control system. A test with a slow control system showed exactly
+// that before this lock. Here a process-wide lock does it. With several
+// instances it would be a database lock (pg_advisory_xact_lock) or an
+// exclusion constraint on the reserved satellite and antenna intervals. The
+// control system also rejects colliding sequences, as the last line of defence.
+//
+// The intent is written to the plan (an outbox entry) before the control
+// system is called, so a crash or outage never leaves commands on the
+// spacecraft that the plan store does not know about.
 func (p *Planner) Register(ctx context.Context, actor, planID string, version int) (PlanView, error) {
 	if err := requireActor(actor); err != nil {
 		return PlanView{}, err
 	}
+	p.commit.Lock()
+	defer p.commit.Unlock()
+
 	plan, err := p.plans.Get(ctx, planID)
 	if err != nil {
 		return PlanView{}, err
@@ -761,56 +818,48 @@ func (p *Planner) Register(ctx context.Context, actor, planID string, version in
 	if plan.Status != domain.PlanApproved {
 		return PlanView{}, fmt.Errorf("%w: only approved plans can be registered (plan is %s)", domain.ErrInvalidState, plan.Status)
 	}
-	// Re-check integrity: the commands about to leave must be the approved ones.
-	if domain.Checksum(plan.Commands) != plan.CommandChecksum {
-		return PlanView{}, errors.New("command checksum mismatch; refusing to register")
+	if plan.Pending != nil {
+		v, err := p.view(ctx, plan)
+		if err != nil {
+			return PlanView{}, err
+		}
+		return v, fmt.Errorf("%w: already queued since %s; it is retried automatically", domain.ErrRegistrationQueued, plan.Pending.RequestedAt.Format("15:04:05Z"))
 	}
-	now := p.now().UTC()
-	if by := plan.RegisterBy(); !by.IsZero() && now.After(by) {
-		return PlanView{}, fmt.Errorf("%w at %s: the first uplink pass starts at %s, too soon to load the sequence; create a revision to re-plan",
-			domain.ErrRegistrationWindowClosed, by.Format("15:04:05Z"), by.Add(domain.RegistrationLead).Format("15:04:05Z"))
-	}
-	// Re-validate against what is true now: another plan may have been
-	// registered since approval, or orbit data and station status changed.
-	in, err := p.validationInput(ctx, plan)
-	if err != nil {
+	if err := p.preRegistrationChecks(ctx, plan); err != nil {
 		return PlanView{}, err
 	}
-	if rep := domain.Validate(in); rep.Count(domain.SeverityError) > 0 {
-		return PlanView{}, &domain.RegistrationBlockedError{Issues: rep.Issues}
-	}
-	req := RegistrationRequest{PlanID: plan.ID, Commands: plan.Commands, Checksum: plan.CommandChecksum, Uplinks: domain.Batches(plan, plan.Commands)}
-	if plan.ParentID != "" {
-		if parent, err := p.plans.Get(ctx, plan.ParentID); err == nil && parent.RegistrationID != "" && parent.Status != domain.PlanSuperseded {
-			req.Replaces = parent.RegistrationID
-			for _, a := range plan.Activities {
-				if a.Locked {
-					req.KeepActivities = append(req.KeepActivities, a.ID)
-				}
-			}
-		}
-	}
-	regID, err := p.control.Register(ctx, req)
-	if err != nil {
-		return PlanView{}, fmt.Errorf("%w: %v", domain.ErrRegistrationRejected, err)
-	}
-	updated, err := p.plans.Update(ctx, planID, version, func(pl *domain.Plan) error {
-		return pl.MarkRegistered(actor, p.now().UTC(), regID)
+	now := p.now().UTC()
+	plan, err = p.plans.Update(ctx, planID, version, func(pl *domain.Plan) error {
+		pl.Pending = &domain.PendingRegistration{Checksum: pl.CommandChecksum, RequestedBy: actor, RequestedAt: now}
+		return nil
 	})
 	if err != nil {
 		return PlanView{}, err
 	}
-	if plan.ParentID != "" {
-		_, _ = p.plans.Update(ctx, plan.ParentID, -1, func(parent *domain.Plan) error {
-			if parent.Status == domain.PlanRegistered || parent.Status == domain.PlanApproved {
-				parent.Status = domain.PlanSuperseded
-				parent.Version++
-				parent.Audit = append(parent.Audit, domain.AuditEntry{Time: p.now().UTC(), Actor: actor, Action: "superseded", Detail: "replaced by " + plan.ID, Version: parent.Version})
-			}
-			return nil
-		})
+	return p.deliver(ctx, plan)
+}
+
+// preRegistrationChecks re-checks an approved plan against what is true now.
+func (p *Planner) preRegistrationChecks(ctx context.Context, plan domain.Plan) error {
+	// Re-check integrity: the commands about to leave must be the approved ones.
+	if domain.Checksum(plan.Commands) != plan.CommandChecksum {
+		return errors.New("command checksum mismatch; refusing to register")
 	}
-	return p.view(ctx, updated)
+	now := p.now().UTC()
+	if by := plan.RegisterBy(); !by.IsZero() && now.After(by) {
+		return fmt.Errorf("%w at %s: the first uplink pass starts at %s, too soon to load the sequence; create a revision to re-plan",
+			domain.ErrRegistrationWindowClosed, by.Format("15:04:05Z"), by.Add(domain.RegistrationLead).Format("15:04:05Z"))
+	}
+	// Another plan may have been registered since approval, or orbit data,
+	// station status and faults may have changed.
+	in, err := p.validationInput(ctx, plan)
+	if err != nil {
+		return err
+	}
+	if rep := domain.Validate(in); rep.Count(domain.SeverityError) > 0 {
+		return &domain.RegistrationBlockedError{Issues: rep.Issues}
+	}
+	return nil
 }
 
 // Revise starts a new draft revision of an approved or registered plan. The

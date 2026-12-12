@@ -30,8 +30,8 @@ func newPlanServerClock(t *testing.T) (*httptest.Server, *time.Time) {
 	cur := now
 	clock := func() time.Time { return cur }
 	svc := usecase.NewService(repository.NewDemo(), repository.NewDemoStations(), propagator.SGP4{}, usecase.WithClock(clock))
-	outages := repository.NewOutages()
-	scs := controlsystem.NewSimulated(controlsystem.Config{Now: clock, Outages: outages})
+	outages := repository.NewFaults()
+	scs := controlsystem.NewSimulated(controlsystem.Config{Now: clock, Faults: outages})
 	planner := usecase.NewPlanner(svc, repository.NewDemoTargets(), repository.NewPlans(), scs, outages, domain.DefaultLimits())
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	srv := httptest.NewServer(NewRouter(svc, planner, log, Config{Now: clock, ClockSpeed: 60}))

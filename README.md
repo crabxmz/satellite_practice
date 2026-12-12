@@ -8,18 +8,27 @@ constellation, covering the whole loop:
 - **Go backend** (Clean Architecture, REST): SGP4 propagation; contact and
   imaging-access prediction; a constraint checker; command sequence
   generation with uplink batching; and a simulated satellite control system
-  and spacecraft that uplinks, executes and reports back. It also supports
-  injected anomalies and rolling revisions that leave committed work alone.
+  and spacecraft that uplinks, executes and reports back. It simulates the
+  **10 most frequent production fault types** end to end (detection, effect,
+  plan marks, attention, runbook, recovery), and supports rolling revisions that
+  leave committed work alone.
+- **Production hardening**:
+  - registration serialised against a reproduced double-booking race;
+  - a registration outbox with an automatic reconciler;
+  - server-side operator identity, so four-eyes approval is enforced;
+  - cached orbit geometry;
+  - a readiness probe;
+  - a background alert monitor.
 - **React + TypeScript frontend** with three views:
   - **Monitor**: Deck.gl ground tracks.
   - **Planning**: an editable drag-and-drop timeline with validation on the
     bars and four-eyes approval.
-  - **Operations**: execution against the plan, attention items with
-    one-click recovery, telemetry, and training injects.
+  - **Operations**: execution against the plan, root-cause-first attention
+    with runbooks, spacecraft telemetry, alerts, and fault injection.
 
-| Operations: a station outage invalidates the registered plan | Planning: the recovery revision, with re-booked contacts proposed |
+| Operations: three faults, root cause first, each with its runbook | Planning: the same faults marked on the plan |
 |---|---|
-| ![operations](docs/operations-attention.png) | ![recovery](docs/planning-recovery.png) |
+| ![operations](docs/faults-operations.png) | ![planning](docs/faults-planning.png) |
 
 > By default the backend loads the real, publicly catalogued **StriX TLEs from
 > CelesTrak** (cached 6 h). If CelesTrak is unreachable it falls back to a
@@ -42,7 +51,8 @@ constellation, covering the whole loop:
 | Safety, speed, usability | Committed work is locked; validation runs against live data; problems come first with the fix next to them |
 | Visualisation | Deck.gl map, D3-scaled timelines with execution overlays, storage chart |
 | Go concurrency, Clean Architecture | errgroup pools, CAS updates, singleflight, ports and adapters, a deterministic simulator |
-| UI testing strategy | 56 Vitest tests: pure rules, components, drag/keyboard, workflows against a fake API |
+| Safety and reliability first | Fault catalog with runbooks; serialised registration; outbox and reconciler; authenticated four-eyes; alerts without anyone watching |
+| UI testing strategy | 67 Vitest tests (pure rules, components, drag/keyboard, workflows against a fake API) plus Playwright end-to-end runs of the main workflow and a fault scenario |
 
 ## Closing the loop: "registered" is not "on board"
 
@@ -101,16 +111,59 @@ activities still show their true state.
 
 ![recovered](docs/operations-recovered.png)
 
-### Training injects and the simulation clock
+## Production faults: simulated, marked, handled
 
-Operators rehearse anomalies. The Operations view can **declare a station
-outage** or **apply an orbit determination update** (shifting a satellite
-along-track by N seconds), which is what invalidates approved geometry in real
-life. Both feed into validation and the simulator, exactly as real data would.
+The 10 fault types operations teams handle most often on a LEO smallsat
+constellation, most frequent first (`domain/fault.go`). Each one is:
+
+- **simulated**: it changes what happens in `infrastructure/controlsystem`;
+- **marked in the plan**: validation codes on the affected bars, and a
+  banner of known faults in the plan window;
+- **marked in operations**: a fault band on the execution timeline, a
+  root-cause attention item with its runbook, and an alert;
+- **handled**: automatic handling plus an operator action.
+
+| # | Fault | Simulated effect | Plan mark | Automatic handling | Operator handling |
+|---|---|---|---|---|---|
+| 1 | **Ground station outage** | Uplinks fail, downlinks get no lock | `station_outage` error; contacts drawn red | Automation routes around the station | Recovery revision, re-book contacts |
+| 2 | **Uplink link loss** | Pass not acknowledged; its commands are skipped | `uplink_link_loss` | Automation avoids the station for uplinks | Revision; re-uplink in an earlier pass |
+| 3 | **Downlink degraded** (rain fade) | Recorder drains at reduced throughput; data stays on board | `downlink_degraded` warning; storage simulated at that rate | A revision **starts from the real recorder fill from telemetry**; automation books extra downlinks elsewhere | Book extra downlinks |
+| 4 | **Partial uplink** (CRC) | Part of the batch fails load verification; the batch is `partial` | `partial_uplink_risk` | Loaded work stays locked in a revision; only missing commands are re-commanded | Extra uplink before the first missing command |
+| 5 | **On-board clock drift** | Acquisitions run but degraded ("image displaced ~30 km") | `clock_offset` warning | Telemetry shows the offset; state `degraded` | Time sync, resolve, re-task |
+| 6 | **Ephemeris error** (orbit update) | Elements change; geometry moves | Incidence and contact errors | `plan_invalidated` raised on registered plans | Revise acquisitions and contacts |
+| 7 | **Control system outage** | No uplinks; telemetry frozen and marked stale; registration refused | `control_system_unavailable` on uplinks | **Registrations are queued in the outbox and retried automatically**; stale telemetry is flagged, never assumed good | Escalate; review after recovery |
+| 8 | **Payload fault** | Acquisition start fails | `payload_unavailable` error | Telemetry `PAYLOAD` flag | Re-task orders to other satellites |
+| 9 | **Recorder degraded** | Usable capacity shrinks; acquisitions fail "recorder full" (cascades from failed downlinks) | `storage_overflow` against the reduced capacity | Storage checks use the degraded capacity | Downlink sooner, or drop orders |
+| 10 | **Safe mode** | On-board timeline flushed; uplinks rejected until resolved | `satellite_safe_mode` error on every activity in the window | Telemetry `SAFE`; flushed activities shown as missed | Spacecraft team recovers; resolve, then revise |
+
+Faults are injected from the Operations view (training) and behave exactly
+like reported ones. Open faults are listed with their runbook and a
+**Resolve** action. The attention list shows the root cause once and does not
+repeat the symptoms it explains. Faults cascade realistically: a failed
+downlink leaves data on board, and with a degraded recorder the next
+acquisition fails "recorder full".
+
+### Simulation clock
 
 `SIM_SPEED` accelerates the single server clock (for example ×30: a day runs in
 48 minutes). The frontend syncs to `/api/v1/clock`, so countdowns, "now" lines
 and validation always agree with the server. It never uses the browser's clock.
+
+## Production hardening
+
+These fixes came from a review of the code under realistic conditions.
+Each one has a regression test.
+
+| Issue found | Evidence | Fix |
+|---|---|---|
+| **Two conflicting plans could both be registered**: a check-then-act race across plans | With 150 ms of control-system latency, both registrations succeeded in **10/10** trials | Registration is serialised (the validate → register → record step is atomic; with several instances this becomes a DB advisory lock or exclusion constraint). The control system, the authority over the on-board timeline, rejects colliding sequences (`schedule_conflict`) as a second check. Regression test: exactly one of two concurrent conflicting registrations wins. |
+| **Dual write** between the plan store and the control system; parent supersede errors ignored | A crash between "control system accepted" and "plan updated" leaves orphaned on-board commands | **Outbox**: intent recorded before the call. A background **reconciler** looks the registration up (idempotent per plan and checksum) and completes it, or retries it, or abandons it with an audit record; it also repairs lineage. A control-system outage returns `202 Accepted` with a queued badge. Tested for crash recovery and outage → retry. |
+| **Four-eyes approval was forgeable** with an `X-Operator` header | `curl -H "X-Operator: bob"` approved your own plan | Sign-in with server-issued session tokens. Identity comes from the token, the header is ignored, and anonymous changes get 401. Demo accounts locally; SSO in production. |
+| **Every read recomputed 24 h of orbit geometry** | ~30 ms per poll; 40 concurrent polls took 1.12 s on 2 cores | Contact predictions cached by element set, stations and window: **~1 ms per poll, 40 concurrent in 0.12 s** |
+| **Startup blocked on CelesTrak** | 10.6 s before the server listened | Listens immediately (24 ms) and seeds in the background; `/readyz` reports readiness |
+| **No detection without a browser open** | Telemetry was processed only on view | A background monitor scans every 5 s and raises deduplicated alerts (log and API; a pager in production), shown as a header bell with acknowledgement |
+
+![queued registration](docs/registration-queued.png)
 
 ## Planning features
 
@@ -142,7 +195,9 @@ and validation always agree with the server. It never uses the browser's clock.
 | `imaging_duration`, `duty_cycle_exceeded`, `storage_overflow` | error | 10–60 s acquisitions; ≤ 120 s imaging per orbit; 64 GB recorder |
 | `too_late_to_command` | error | New draft activities need ≥ 10 min of lead time |
 | `conflicts_with_registered_plan` / `antenna_booked` | error | Another **registered plan** already commands the satellite or books the antenna (also re-checked at registration) |
-| `committed_contact_at_risk` | warning | Locked contact during an outage |
+| `committed_contact_at_risk` / `committed_activity_at_risk` | warning | Locked work that a new outage or fault will spoil: plan a replacement |
+| `satellite_safe_mode`, `payload_unavailable`, `uplink_link_loss`, `control_system_unavailable` | error | Activity falls in a known fault window (see the fault catalog) |
+| `clock_offset`, `downlink_degraded`, `partial_uplink_risk` | warning | Known degradation will impair the activity |
 | `empty_uplink`, `empty_downlink`, `short_downlink` | warning | Wasted contact time |
 | `storage_high`, `data_not_downlinked` | warning | Recorder above 80 %, data left on board |
 | `aging_orbit_data` / `stale_orbit_data` | warning | TLE older than 24 h / 72 h (thresholds served by `/limits`; amber and red in the Monitor view) |
@@ -162,7 +217,10 @@ and validation always agree with the server. It never uses the browser's clock.
 | Two plans commanding one satellite | Validation treats other registered plans as fixed commitments (except plans in the same revision lineage); approval and registration both re-check |
 | Approval going stale | Approved plans show a "register by" deadline (2 min before the first uplink pass); after it, Register is disabled with a pointer to Revise and the API returns `registration_window_closed` |
 | Automation surprises | Proposals only; nothing changes until a person accepts |
-| Traceability | Append-only audit log per plan, plus a telemetry event log per registration |
+| Racing registrations | Serialised commit step, plus collision rejection by the control system (see Production hardening) |
+| Lost or duplicated registrations | Outbox, idempotent lookup and reconciler |
+| Identity | Server-issued sessions; the client cannot claim to be someone else |
+| Traceability | Append-only audit log per plan (including queued and rejected registrations), a telemetry event log per registration, and the fault log |
 
 ## Architecture
 
@@ -175,19 +233,21 @@ backend/
     │   ├── validate.go          constraint rules, uplink coverage, storage simulation
     │   ├── commands.go          command generation, uplink batching, checksum, diff
     │   ├── execution.go         execution states, reconciliation, attention items
+    │   ├── fault.go             fault catalog (10 kinds, runbooks), fault model
     │   └── tle.go               TLE parsing, along-track orbit updates
     ├── usecase/                 application services and ports
     │   ├── planning.go          opportunities, editing, contact automation, approval, registration
-    │   └── execution.go         execution view, rolling revisions, outages, orbit updates
+    │   ├── execution.go         execution view, rolling revisions, orbit updates
+    │   └── faults.go            fault injection and resolution, outbox reconciler, alerts
     ├── infrastructure/
     │   ├── propagator/          SGP4 adapter
-    │   ├── repository/          TLEs, stations, orders, plans (CAS), outages
-    │   └── controlsystem/       simulated control system and spacecraft
+    │   ├── repository/          TLEs, stations, orders, plans (CAS), fault log
+    │   └── controlsystem/       simulated control system and spacecraft (shared per-satellite state, 10 fault effects, collision check)
     ├── simclock/                accelerated simulation clock
-    └── interface/httpapi/       REST handlers, DTOs, error mapping
+    └── interface/httpapi/       REST handlers, DTOs, error mapping, authentication
 frontend/src/
 ├── planning/                    workspace, timeline, orders, inspector, panels, rules, zoom hook
-├── operations/                  execution view, attention, event log, batches, training injects
+├── operations/                  execution view, attention and runbooks, fault panel, telemetry strip, alerts
 ├── components/                  monitoring map and charts
 ├── api/  hooks/  lib/           typed client, polling, operator identity, simulation clock, geometry
 ```
@@ -205,17 +265,25 @@ frontend/src/
 | `POST …/proposals/contacts` | Proposed uplinks and downlinks |
 | `POST …/approve`, `…/register`, `…/revisions` | Workflow |
 | `GET …/diff`, `…/commands`, `…/execution` | Revision diff, commands (with uplink IDs), reconciled execution |
-| `GET\|POST /api/v1/outages`, `DELETE /api/v1/outages/{oid}` | Ground station outages |
+| `GET\|POST /api/v1/outages`, `DELETE /api/v1/outages/{oid}` | Ground station outages (a view over `station_outage` faults) |
+| `GET /api/v1/faults/catalog`, `GET\|POST /api/v1/faults`, `POST /api/v1/faults/{fid}/resolve` | Fault catalog and runbooks, fault log, injection, resolution |
+| `GET /api/v1/spacecraft` | Telemetry per satellite: mode, recorder, clock offset, payload, stale flag |
+| `GET /api/v1/alerts`, `POST /api/v1/alerts/{aid}/ack` | Alerts from the background monitor |
+| `POST\|GET\|DELETE /api/v1/session` | Sign in, current operator, sign out |
+| `GET /api/v1/healthz`, `/readyz` | Liveness, readiness |
 
 Errors use `{"error":{"code","message"}}`:
 
 | Status | Codes |
 |---|---|
 | 400 | `bad_request` |
+| 202 | Registration accepted into the outbox (control system unreachable) |
+| 401 | `unauthenticated`, `invalid_credentials` |
 | 403 | `four_eyes` |
 | 404 | `not_found` |
-| 409 | `version_conflict`, `invalid_state`, `registration_window_closed` |
+| 409 | `version_conflict`, `invalid_state`, `registration_window_closed`, `schedule_conflict` |
 | 422 | `approval_blocked` / `registration_blocked` (with `issues[]`), `registration_rejected` |
+| 503 | `control_system_unavailable` |
 
 ## Running it
 
@@ -228,8 +296,11 @@ make dev-api-demo       # synthetic constellation, offline
 cd frontend && npm install && npm run dev    # UI on http://localhost:5173
 ```
 
-The server seeds a **registered** "Daily operation plan" that is already
-executing, and a **draft** "Next-day plan". Things to try:
+Sign in with the header control. The demo accounts are `alice`, `bob`,
+`carol`, `dave` and `ops`, and each password is the same as the username.
+Switching operator means signing in as that person. The server seeds a
+**registered** "Daily operation plan" that is already executing, and a
+**draft** "Next-day plan". Things to try:
 
 - **Operations**: watch uplinks get acknowledged and acquisitions complete.
   Declare an outage at the station of the next scheduled uplink, then
@@ -239,6 +310,11 @@ executing, and a **draft** "Next-day plan". Things to try:
   switch the operator to `dave`, **Approve** and **Register**.
 - **Operations** again: the revision runs, and the old registration shows as
   superseded in the event log.
+- **Faults**: in Operations, inject a safe mode on a satellite of the daily
+  plan. Telemetry shows SAFE, its row gets a band, the attention item shows
+  the runbook, and Planning shows the fault banner and errors on the
+  activities. Inject a **control system outage**, then register a plan: it is
+  queued, and goes through by itself when the outage ends.
 
 ```bash
 make test               # go vet + go test -race, then tsc + vitest
@@ -251,6 +327,8 @@ make e2e                # Playwright: complete plan → four-eyes approve → re
 | `SIM_UPLINK_FAIL_RATE` / `SIM_PAYLOAD_FAIL_RATE` | `0.05` / `0.03` | Random failure rates (deterministic per item) |
 | `TLE_SOURCE` | `celestrak` | `celestrak` (demo fallback if unreachable) or `demo` |
 | `SEED_PLAN` | `true` | Seed the registered and draft plans |
+| `AUTH` | `on` | `off` trusts an `X-Operator` header (local development only) |
+| `OPERATOR_ACCOUNTS` | `alice:alice,…,ops:ops` | `user:password` list for the demo sign-in |
 | `ADDR`, `CORS_ORIGIN`, `STATIC_DIR`, `CELESTRAK_URL` | | Server settings |
 
 ## Tests
@@ -258,33 +336,50 @@ make e2e                # Playwright: complete plan → four-eyes approve → re
 - **Go** (all with `-race`):
   - Every constraint rule, including uplink coverage and outages.
   - Command-to-uplink assignment, reconciliation states and attention items.
-  - Simulator behaviour: nominal run, outages, failure rates, supersede,
-    idempotency.
+  - Simulator behaviour: nominal run, failure rates, supersede, idempotency,
+    **one test per fault type**, the downlink-failure → recorder-full cascade,
+    and collision rejection.
+  - Production fixes: **concurrent conflicting registrations (exactly one
+    wins, with 150 ms latency)**, outbox retry after a control-system outage,
+    crash recovery by lookup, faults marking plans and resolving, revisions
+    starting from telemetry storage, alert deduplication and acknowledgement,
+    and authentication (forged headers rejected).
   - End to end on real SGP4 geometry: a nominal closed loop; **proactive
     recovery from a station outage**; a payload failure dropped from the
     revision; **an orbit update invalidating a registered plan**; on-board work
     staying committed in a revision.
   - The HTTP contract for every endpoint and error code.
-- **Browser end-to-end** (`frontend/e2e`, runs in CI): the most frequent
-  workflow against the real Go server, from finishing a draft with
-  auto-scheduled contacts, through four-eyes approval and registration, to
-  seeing it in Operations.
-- **Frontend** (56 tests): simulation clock sync; action rules; timeline
-  rendering, drag and keyboard; locked and executed bars; inspector; Operations
-  view (attention first, one-click recovery, event filter, outage injection);
-  and workspace flows against a fake API.
+- **Browser end-to-end** (`frontend/e2e`, runs in CI), against the real Go
+  server:
+  - the most frequent workflow, from finishing a draft through four-eyes
+    approval (with real sign-in) and registration to Operations;
+  - a safe-mode fault, from injection through telemetry, timeline band and
+    planning banner to resolution.
+- **Frontend** (67 tests): simulation clock sync; action rules (including
+  queued registration); timeline rendering, drag, keyboard and **fault
+  marks**; locked and executed bars; sign-in and the auth header; the
+  Operations view (runbooks, resolve, fault injection, telemetry, alerts); and
+  workspace flows (fault banner, queued registration) against a fake API.
 
 ## Known limitations and next steps
 
-- **In-memory state.** Production would use PostgreSQL (with a `version`
-  column), and telemetry would be ingested from the real control system
-  instead of polled from a simulator.
-- **No authentication.** Use SSO and roles (planner, approver, operator).
+- **In-memory state.** Plans, the fault log, alerts and the outbox are lost on
+  restart. Production would use PostgreSQL, with a `version` column, an outbox
+  table and an exclusion constraint on reserved satellite and antenna
+  intervals, instead of the in-process lock. Telemetry would be ingested from
+  the real control system.
+- **Demo authentication.** Static accounts with hashed passwords. Production
+  needs SSO (OIDC) with roles (planner, approver, operator); approval would be
+  limited to the approver role.
 - **Simplified physics.** Spherical-Earth incidence, no attitude or slew-rate or
   power model, TLE/SGP4 geometry.
-- **Storage simulation is optimistic about committed work.** It assumes a
-  locked downlink at risk still succeeds. It should treat at-risk contacts as
-  failing, so automation books a replacement on its own.
+- **Storage simulation is optimistic about committed work at risk.** Data left
+  on board is now picked up from telemetry once it happens. A locked downlink
+  that a new fault will spoil is still assumed to succeed until then (it is
+  flagged `committed_activity_at_risk`).
+- **Fault detection is declared, not inferred.** Faults are injected or
+  reported. A next step is inferring them from telemetry patterns, for example
+  repeated unacknowledged passes at one station suggesting `uplink_link_loss`.
 - **Polling.** SSE or WebSockets would push telemetry and plan changes instantly.
 - **Ideas:**
   - Selective unlock of on-board activities (deleting on-board time tags via

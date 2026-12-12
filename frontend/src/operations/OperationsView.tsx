@@ -4,14 +4,15 @@ import { api } from "../api/client";
 import type { Attention, Execution, ExecEvent, PlanSummary } from "../api/planTypes";
 import type { GroundStation } from "../api/types";
 import { usePolling } from "../hooks/usePolling";
-import { clockSpeed, simNowMs } from "../lib/clock";
 import { satelliteColor } from "../lib/colors";
 import { utcDateTime, utcTime } from "../lib/format";
 import { PlanTimeline, type TimelineSatellite } from "../planning/PlanTimeline";
 import { useTimelineView, ZoomControls } from "../planning/useTimelineView";
+import { FaultPanel } from "./FaultPanel";
+import type { Alert, SpacecraftState } from "../api/planTypes";
 
 const EXEC_POLL_MS = 3_000;
-const STATE_ORDER = ["completed", "in_progress", "on_board", "planned", "failed", "missed", "cancelled"] as const;
+const STATE_ORDER = ["completed", "degraded", "in_progress", "on_board", "planned", "failed", "missed", "cancelled"] as const;
 
 interface Props {
   operator: string;
@@ -41,6 +42,11 @@ export function OperationsView({ operator, now, onOpenPlan }: Props) {
 
   const planQ = usePolling((s) => (planId ? api.plan(planId, s) : Promise.resolve(undefined)), 10_000, [planId]);
   const execQ = usePolling((s) => (planId ? api.execution(planId, s) : Promise.resolve(undefined)), EXEC_POLL_MS, [planId]);
+  const [tick, setTick] = useState(0); // bumps polling after a change
+  const faultsQ = usePolling((s) => api.faults(s), 5_000, [tick]);
+  const catalogQ = usePolling((s) => api.faultCatalog(s), 3_600_000);
+  const craftQ = usePolling((s) => api.spacecraft(s), 5_000, [tick]);
+  const alertsQ = usePolling((s) => api.alerts(s), 5_000, [tick]);
   const plan = planQ.data?.id === planId ? planQ.data : undefined;
   const exec = execQ.data?.planId === planId ? execQ.data : undefined;
 
@@ -89,8 +95,37 @@ export function OperationsView({ operator, now, onOpenPlan }: Props) {
           onFocus={focus}
           onOpenPlan={onOpenPlan}
           plans={plans.data ?? []}
+          onResolve={async (faultId) => {
+            try {
+              await api.resolveFault(operator, faultId);
+              setNotice({ kind: "ok", text: `Fault ${faultId} resolved` });
+              setTick((t) => t + 1);
+            } catch (err) {
+              setNotice({ kind: "error", text: (err as Error).message });
+            }
+          }}
         />
-        <SimulationControls operator={operator} stations={stationsQ.data ?? []} satellites={satellites} onNotice={setNotice} />
+        <AlertList
+          alerts={alertsQ.data ?? []}
+          operator={operator}
+          onAck={async (id) => {
+            try {
+              await api.ackAlert(operator, id);
+              setTick((t) => t + 1);
+            } catch (err) {
+              setNotice({ kind: "error", text: (err as Error).message });
+            }
+          }}
+        />
+        <FaultPanel
+          operator={operator}
+          catalog={catalogQ.data ?? []}
+          faults={faultsQ.data ?? []}
+          stations={stationsQ.data ?? []}
+          satellites={satellites}
+          onNotice={setNotice}
+          onChanged={() => setTick((t) => t + 1)}
+        />
       </aside>
 
       <main className="main">
@@ -116,6 +151,7 @@ export function OperationsView({ operator, now, onOpenPlan }: Props) {
             <span className="spacer" />
             {exec && <span className="hint">telemetry as of {utcTime(exec.asOf)}Z</span>}
           </div>
+          {craftQ.data && <SpacecraftStrip states={craftQ.data} nameOf={nameOf} />}
           {exec && (
             <div className="plan-row">
               {STATE_ORDER.filter((s) => exec.summary[s]).map((s) => (
@@ -158,12 +194,13 @@ export function OperationsView({ operator, now, onOpenPlan }: Props) {
               view={view}
               onViewChange={setView}
               states={exec?.states}
+              faults={faultsQ.data}
             />
           </section>
         )}
 
         {exec && (
-          <div className="plan-bottom">
+          <div className="plan-bottom ops-bottom">
             <section className="panel">
               <div className="panel-head">
                 <h2>Telemetry & events</h2>
@@ -194,6 +231,7 @@ function AttentionPanel({
   onFocus,
   onOpenPlan,
   plans,
+  onResolve,
 }: {
   exec: Execution | undefined;
   summary: PlanSummary | undefined;
@@ -203,6 +241,7 @@ function AttentionPanel({
   onFocus: (id: string) => void;
   onOpenPlan: (id: string) => void;
   plans: PlanSummary[];
+  onResolve: (faultId: string) => void;
 }) {
   const items = exec?.attention ?? [];
   const openRevision = summary && plans.find((p) => p.parentId === summary.id);
@@ -219,6 +258,21 @@ function AttentionPanel({
               <code>{a.code}</code>
             </div>
             <p>{a.message}</p>
+            {a.runbook && a.runbook.length > 0 && (
+              <details className="runbook">
+                <summary>Runbook ({a.runbook.length} steps)</summary>
+                <ol>
+                  {a.runbook.map((step, k) => (
+                    <li key={k}>{step}</li>
+                  ))}
+                </ol>
+              </details>
+            )}
+            {a.action === "resolve_fault" && a.faultId && (
+              <button type="button" className="btn small" disabled={!operator} onClick={() => onResolve(a.faultId!)}>
+                Mark fault resolved
+              </button>
+            )}
             <div className="att-ids">
               {a.activityIds.slice(0, 6).map((id) => (
                 <button key={id} type="button" className="id-chip" onClick={() => onFocus(id)}>
@@ -319,118 +373,52 @@ function BatchTable({ exec, nameOf, stations, onFocus }: { exec: Execution; name
   );
 }
 
-/**
- * Training injects: the anomalies operators must handle, on demand. A real
- * system would receive these from station monitoring and flight dynamics.
- */
-function SimulationControls({
-  operator,
-  stations,
-  satellites,
-  onNotice,
-}: {
-  operator: string;
-  stations: GroundStation[];
-  satellites: TimelineSatellite[];
-  onNotice: (n: { kind: "ok" | "error"; text: string }) => void;
-}) {
-  const outages = usePolling((s) => api.outages(s), 5_000);
-  const [station, setStation] = useState("");
-  const [startMin, setStartMin] = useState(0);
-  const [hours, setHours] = useState(2);
-  const [reason, setReason] = useState("antenna drive failure");
-  const [sat, setSat] = useState(0);
-  const [shift, setShift] = useState(120);
-
-  const st = station || stations[0]?.id || "";
-  const satId = sat || satellites[0]?.id || 0;
-  const run = async (fn: () => Promise<unknown>, ok: string) => {
-    try {
-      await fn();
-      onNotice({ kind: "ok", text: ok });
-    } catch (err) {
-      onNotice({ kind: "error", text: (err as Error).message });
-    }
-  };
-
+/** Latest telemetry per satellite: mode, recorder fill, clock, payload. */
+function SpacecraftStrip({ states, nameOf }: { states: SpacecraftState[]; nameOf: (id?: number) => string }) {
   return (
-    <section className="sim-controls" aria-label="Training injects">
-      <h2>Training injects</h2>
-      <p className="hint">Simulation clock ×{clockSpeed()}. Injected anomalies show up in telemetry and validation as real ones would.</p>
-
-      <h3>Ground station outage</h3>
-      <div className="form-grid">
-        <select aria-label="Station" value={st} onChange={(e) => setStation(e.target.value)}>
-          {stations.map((s) => (
-            <option key={s.id} value={s.id}>
-              {s.name}
-            </option>
-          ))}
-        </select>
-        <select aria-label="Outage start" value={startMin} onChange={(e) => setStartMin(Number(e.target.value))}>
-          {[0, 15, 30, 60, 120].map((m) => (
-            <option key={m} value={m}>
-              {m === 0 ? "from now" : `in ${m} min`}
-            </option>
-          ))}
-        </select>
-        <select aria-label="Outage duration" value={hours} onChange={(e) => setHours(Number(e.target.value))}>
-          {[0.5, 1, 2, 4, 8].map((h) => (
-            <option key={h} value={h}>
-              for {h} h
-            </option>
-          ))}
-        </select>
-        <input aria-label="Reason" value={reason} onChange={(e) => setReason(e.target.value)} />
-      </div>
-      <button
-        type="button"
-        className="btn"
-        disabled={!st || !operator.trim()}
-        onClick={() =>
-          run(async () => {
-            const from = new Date(simNowMs() + startMin * 60_000);
-            await api.addOutage(operator, { stationId: st, from, to: new Date(from.getTime() + hours * 3600_000), reason });
-          }, `Outage declared at ${stations.find((s) => s.id === st)?.name ?? st}`)
-        }
-      >
-        Declare outage
-      </button>
-      <ul className="outage-list">
-        {(outages.data ?? []).map((o) => (
-          <li key={o.id}>
-            <span>
-              <strong>{stations.find((s) => s.id === o.stationId)?.name ?? o.stationId}</strong> {utcTime(o.from).slice(0, 5)}–{utcTime(o.to).slice(0, 5)}Z · {o.reason}
+    <div className="craft-strip" aria-label="Spacecraft telemetry">
+      {states.map((s) => {
+        const pct = s.capacityMB ? Math.round((100 * s.storageMB) / s.capacityMB) : 0;
+        const bad = s.mode === "SAFE" || !s.payloadOk;
+        return (
+          <div key={s.satelliteId} className={`craft${bad ? " bad" : ""}${s.stale ? " stale" : ""}`} title={s.stale ? `Stale: last telemetry ${utcTime(s.asOf)}Z` : `As of ${utcTime(s.asOf)}Z`}>
+            <strong>{nameOf(s.satelliteId)}</strong>
+            <span className={`mode ${s.mode.toLowerCase()}`}>{s.mode}</span>
+            <span className={pct > 80 ? "warn" : undefined}>
+              REC {(s.storageMB / 1000).toFixed(1)}/{(s.capacityMB / 1000).toFixed(0)} GB
             </span>
-            <button type="button" className="btn small" onClick={() => run(() => api.removeOutage(operator, o.id), `Outage ${o.id} cleared`)}>
-              Clear
-            </button>
+            {Math.abs(s.clockOffsetSec) > 0 && <span className="warn">CLK {s.clockOffsetSec > 0 ? "+" : ""}{s.clockOffsetSec}s</span>}
+            {!s.payloadOk && <span className="bad-text">PAYLOAD</span>}
+            {s.stale && <span className="warn">STALE</span>}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+/** Alerts raised by the background monitor, newest first. */
+function AlertList({ alerts, operator, onAck }: { alerts: Alert[]; operator: string; onAck: (id: number) => void }) {
+  const open = alerts.filter((a) => !a.ackedBy);
+  if (alerts.length === 0) return null;
+  return (
+    <section className="alerts" aria-label="Alerts">
+      <h2>Alerts ({open.length} unacknowledged)</h2>
+      <ul className="alert-list">
+        {alerts.slice(0, 8).map((a) => (
+          <li key={a.id} className={`${a.severity}${a.ackedBy ? " acked" : ""}`}>
+            <span className="alert-time">{utcTime(a.time).slice(0, 5)}Z</span> <code>{a.code}</code> {a.planId}
+            <div className="alert-msg">{a.message}</div>
+            {a.ackedBy ? (
+              <span className="hint">acknowledged by {a.ackedBy}</span>
+            ) : (
+              <button type="button" className="btn small" disabled={!operator} onClick={() => onAck(a.id)}>
+                Acknowledge
+              </button>
+            )}
           </li>
         ))}
       </ul>
-
-      <h3>Orbit determination update</h3>
-      <div className="form-grid">
-        <select aria-label="Satellite" value={satId} onChange={(e) => setSat(Number(e.target.value))}>
-          {satellites.map((s) => (
-            <option key={s.id} value={s.id}>
-              {s.name}
-            </option>
-          ))}
-        </select>
-        <label className="inline">
-          along-track
-          <input type="number" aria-label="Along-track shift in seconds" value={shift} step={10} onChange={(e) => setShift(Number(e.target.value))} /> s
-        </label>
-      </div>
-      <button
-        type="button"
-        className="btn"
-        disabled={!satId || !operator.trim()}
-        onClick={() => run(() => api.orbitUpdate(operator, satId, shift), `New elements for ${satellites.find((s) => s.id === satId)?.name}: every prediction moved by ${shift} s`)}
-      >
-        Apply orbit update
-      </button>
     </section>
   );
 }

@@ -20,7 +20,32 @@ var (
 	ErrRegistrationWindowClosed = errors.New("registration window closed")
 	// ErrRegistrationRejected means the control system refused the sequence.
 	ErrRegistrationRejected = errors.New("control system rejected the sequence")
+	// ErrControlSystemUnavailable is a transient failure: the control system
+	// cannot be reached. Registrations are queued and retried.
+	ErrControlSystemUnavailable = errors.New("control system unavailable")
+	// ErrScheduleConflict means the sequence collides with commands already
+	// on the timeline (another plan won a race to the same satellite or antenna).
+	ErrScheduleConflict = errors.New("schedule conflict")
+	// ErrRegistrationQueued means the registration was recorded but the
+	// control system could not be reached; it will be retried automatically.
+	ErrRegistrationQueued = errors.New("registration queued")
+	// ErrFaultResolved means the fault is already closed.
+	ErrFaultResolved = errors.New("fault already resolved")
 )
+
+// PendingRegistration is the outbox entry for a registration in flight:
+// it is recorded before the control system is called, so a crash or a
+// control-system outage can never leave the spacecraft with commands the
+// plan store does not know about. The reconciler resolves it by looking the
+// registration up (idempotent per plan and checksum) or retrying.
+type PendingRegistration struct {
+	Checksum    string
+	RequestedBy string
+	RequestedAt time.Time
+	Attempts    int
+	LastError   string
+	LastAttempt time.Time
+}
 
 // RegistrationLead is how long before its first uplink pass a sequence must
 // be registered, so the ground station can load it.
@@ -168,6 +193,8 @@ type Plan struct {
 	RegisteredBy   string
 	RegisteredAt   time.Time
 	RegistrationID string
+	// Pending is set while a registration is in flight (outbox).
+	Pending *PendingRegistration
 
 	Audit []AuditEntry
 }
@@ -178,6 +205,10 @@ func (p Plan) Clone() Plan {
 	c.Activities = slices.Clone(p.Activities)
 	c.Contributors = slices.Clone(p.Contributors)
 	c.Audit = slices.Clone(p.Audit)
+	if p.Pending != nil {
+		pr := *p.Pending
+		c.Pending = &pr
+	}
 	c.Commands = make([]Command, len(p.Commands))
 	for i, cmd := range p.Commands {
 		cmd.Params = slices.Clone(cmd.Params)
@@ -265,6 +296,7 @@ func (p *Plan) MarkRegistered(actor string, now time.Time, registrationID string
 		return fmt.Errorf("%w: only approved plans can be registered (plan is %s)", ErrInvalidState, p.Status)
 	}
 	p.Status = PlanRegistered
+	p.Pending = nil
 	p.RegisteredBy, p.RegisteredAt, p.RegistrationID = actor, now, registrationID
 	p.Version++
 	p.Audit = append(p.Audit, AuditEntry{Time: now, Actor: actor, Action: "registered", Detail: "control system id " + registrationID, Version: p.Version})

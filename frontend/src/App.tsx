@@ -12,7 +12,9 @@ import { satelliteColor, type RGB } from "./lib/colors";
 import { splitAntimeridian, type LonLat } from "./lib/geo";
 import { utcDateTime, utcTime } from "./lib/format";
 import { PlanWorkspace } from "./planning/PlanWorkspace";
-import { useOperator } from "./hooks/useOperator";
+import { useSession } from "./hooks/useSession";
+import { OperatorControl } from "./components/OperatorControl";
+import { AlertBell } from "./operations/AlertBell";
 import { clockSpeed, simNowMs, syncClock } from "./lib/clock";
 import { OperationsView } from "./operations/OperationsView";
 import { MapErrorBoundary } from "./components/MapErrorBoundary";
@@ -28,7 +30,8 @@ export default function App() {
   const now = useNow(1000);
   const [selectedId, setSelectedId] = useState<number>();
   const [tab, setTab] = useState<"monitor" | "plan" | "ops">("monitor");
-  const [operator, setOperator] = useOperator();
+  const session = useSession();
+  const operator = session.operator;
   const [focusPlanId, setFocusPlanId] = useState<string>();
   const [speed, setSpeed] = useState(1);
   const [dataSource, setDataSource] = useState<string>();
@@ -134,22 +137,8 @@ export default function App() {
           </nav>
         </div>
         <div className="topbar-right">
-          <label className="operator">
-            Operator
-            <input
-              value={operator}
-              onChange={(e) => setOperator(e.target.value.trim())}
-              list="operators"
-              id="operator-input"
-              size={8}
-              aria-label="Operator name"
-            />
-            <datalist id="operators">
-              <option value="alice" />
-              <option value="bob" />
-              <option value="carol" />
-            </datalist>
-          </label>
+          <OperatorControl session={session} />
+          <AlertBell onOpen={() => setTab("ops")} />
           <span className={`status ${error ? "bad" : fleet.data ? "ok" : ""}`} role="status">
             {error ? `API error: ${error.message}` : fleet.updatedAt ? `Live · updated ${utcTime(fleet.updatedAt)}Z` : "Connecting…"}
           </span>

@@ -17,6 +17,7 @@ const (
 	CmdFailed    CommandState = "failed"    // executed with an error
 	CmdSkipped   CommandState = "skipped"   // time tag passed but the command never reached the satellite
 	CmdCancelled CommandState = "cancelled" // removed by a later registration
+	CmdDegraded  CommandState = "degraded"  // executed, but not as intended (late, reduced throughput)
 )
 
 // BatchState is the state of one uplink pass.
@@ -27,6 +28,7 @@ const (
 	BatchOnBoard   BatchState = "on_board"
 	BatchFailed    BatchState = "failed"
 	BatchCancelled BatchState = "cancelled"
+	BatchPartial   BatchState = "partial" // acknowledged, but some commands failed load verification
 )
 
 // CommandStatus is a command plus its reported state.
@@ -63,6 +65,10 @@ type ExecutionStatus struct {
 	Commands       []CommandStatus
 	Batches        []BatchStatus
 	Events         []ExecEvent
+	// Stale is set while the control system is unreachable: the snapshot is
+	// the last one received, as of StaleSince.
+	Stale      bool
+	StaleSince time.Time
 }
 
 // ActivityState is the reconciled, operator-facing state of an activity.
@@ -76,7 +82,8 @@ const (
 	ActFailed     ActivityState = "failed"
 	ActMissed     ActivityState = "missed" // never executed: commands were not on board
 	ActCancelled  ActivityState = "cancelled"
-	ActUnknown    ActivityState = "unknown" // no data from the control system
+	ActDegraded   ActivityState = "degraded" // ran, but the result is impaired
+	ActUnknown    ActivityState = "unknown"  // no data from the control system
 )
 
 // Attention is something an operator must look at, and what to do about it.
@@ -86,8 +93,23 @@ type Attention struct {
 	Message     string
 	ActivityIDs []string
 	// Action is the suggested next step: "revise" (create a recovery
-	// revision) or "" (information only).
-	Action string
+	// revision), "resolve_fault" (close FaultID once the runbook is done) or
+	// "" (information only).
+	Action  string
+	FaultID string
+	Runbook []string
+}
+
+// ReconcileInput is everything Reconcile needs.
+type ReconcileInput struct {
+	Plan       Plan
+	Statuses   []ExecutionStatus // newest registration first
+	Validation ValidationReport
+	Targets    map[string]Target
+	Stations   map[string]GroundStation
+	Satellites map[int]Satellite
+	Faults     []Fault
+	Now        time.Time
 }
 
 // ExecutionReport is the plan reconciled with what actually happened.
@@ -103,6 +125,17 @@ type ExecutionReport struct {
 // That is how locked activities, commanded by a parent registration, still
 // get their true state in a revision.
 func Reconcile(p Plan, statuses []ExecutionStatus, validation ValidationReport, targets map[string]Target, stations map[string]GroundStation, sats map[int]Satellite, now time.Time) ExecutionReport {
+	return ReconcileFull(ReconcileInput{Plan: p, Statuses: statuses, Validation: validation, Targets: targets, Stations: stations, Satellites: sats, Now: now})
+}
+
+// ReconcileFull is Reconcile with fault context: active faults that touch
+// the plan's satellites or stations become attention items with their
+// runbook, ahead of the symptoms they cause.
+func ReconcileFull(in ReconcileInput) ExecutionReport {
+	p, statuses, validation, targets, stations, sats, now := in.Plan, in.Statuses, in.Validation, in.Targets, in.Stations, in.Satellites, in.Now
+	if stations == nil {
+		stations = map[string]GroundStation{}
+	}
 	rep := ExecutionReport{States: map[string]ActivityState{}, Summary: map[ActivityState]int{}}
 	satName := func(id int) string {
 		if s, ok := sats[id]; ok {
@@ -121,6 +154,75 @@ func Reconcile(p Plan, statuses []ExecutionStatus, validation ValidationReport, 
 			return "downlink via " + stations[a.StationID].Name
 		default:
 			return "uplink via " + stations[a.StationID].Name
+		}
+	}
+
+	stationName := func(id string) string {
+		if s, ok := stations[id]; ok && s.Name != "" {
+			return s.Name
+		}
+		return id
+	}
+
+	// Root causes first: faults affecting this plan's satellites or stations.
+	usedSat, usedStation := map[int]bool{}, map[string]bool{}
+	for _, a := range p.Activities {
+		usedSat[a.SatelliteID] = true
+		if a.StationID != "" {
+			usedStation[a.StationID] = true
+		}
+	}
+	for _, f := range in.Faults {
+		spec, ok := Spec(f.Kind)
+		if !ok {
+			continue
+		}
+		relevant := spec.Scope == ScopeSystem || usedSat[f.SatelliteID] || usedStation[f.StationID]
+		if !relevant {
+			continue
+		}
+		var active bool
+		if spec.Instant {
+			active = now.Sub(f.From) < 3*time.Hour && !f.From.After(now)
+		} else {
+			active = f.Overlaps(now, p.End) && f.ResolvedAt.IsZero()
+		}
+		if !active {
+			continue
+		}
+		when := "since " + f.From.Format("15:04Z")
+		if f.From.After(now) {
+			when = "from " + f.From.Format("15:04Z")
+		}
+		if end := f.End(); !end.IsZero() && !spec.Instant {
+			when += " until " + end.Format("15:04Z")
+		}
+		var ids []string
+		for _, a := range p.Activities {
+			if f.Affects(a.SatelliteID, a.StationID) && f.Overlaps(a.Start, a.End) && !spec.Instant {
+				ids = append(ids, a.ID)
+			}
+		}
+		reason := ""
+		if f.Reason != "" {
+			reason = " (" + f.Reason + ")"
+		}
+		action := "resolve_fault"
+		if spec.Instant {
+			action = ""
+		}
+		rep.Attention = append(rep.Attention, Attention{
+			Severity: spec.Severity, Code: string(f.Kind), FaultID: f.ID, Action: action, Runbook: spec.Runbook, ActivityIDs: ids,
+			Message: fmt.Sprintf("%s %s%s. %s", f.Describe(satName, stationName), when, reason, spec.Effect),
+		})
+	}
+	for _, st := range statuses {
+		if st.Stale {
+			rep.Attention = append(rep.Attention, Attention{
+				Severity: SeverityWarning, Code: "telemetry_stale",
+				Message: fmt.Sprintf("No telemetry since %s: the control system is unreachable. States shown may be out of date; do not assume success.", st.StaleSince.Format("15:04:05Z")),
+			})
+			break
 		}
 	}
 
@@ -145,6 +247,20 @@ func Reconcile(p Plan, statuses []ExecutionStatus, validation ValidationReport, 
 					Message: fmt.Sprintf("%s on %s failed: %s. %s", capitalize(what(a)), satName(a.SatelliteID), commandDetail(a.ID, statuses), a.Type.consequence()),
 				})
 			}
+		case ActDegraded:
+			if a.Type == ActivityUplink {
+				affected := activitiesInBatch(a.ID, statuses)
+				rep.Attention = append(rep.Attention, Attention{
+					Severity: SeverityError, Code: "uplink_partial", Action: "revise", ActivityIDs: append([]string{a.ID}, affected...),
+					Message: fmt.Sprintf("%s on %s loaded only partly (%s). %d activit%s are missing commands and must be re-uplinked.",
+						capitalize(what(a)), satName(a.SatelliteID), batchDetail(a.ID, statuses), len(affected), plural(len(affected), "y", "ies")),
+				})
+			} else {
+				rep.Attention = append(rep.Attention, Attention{
+					Severity: SeverityWarning, Code: string(a.Type) + "_degraded", ActivityIDs: []string{a.ID}, Action: "revise",
+					Message: fmt.Sprintf("%s on %s ran degraded: %s. %s", capitalize(what(a)), satName(a.SatelliteID), commandDetailState(a.ID, statuses, CmdDegraded), a.Type.degradedConsequence()),
+				})
+			}
 		case ActMissed:
 			rep.Attention = append(rep.Attention, Attention{
 				Severity: SeverityError, Code: "activity_missed", ActivityIDs: []string{a.ID}, Action: "revise",
@@ -164,11 +280,24 @@ func Reconcile(p Plan, statuses []ExecutionStatus, validation ValidationReport, 
 
 	// Constraint errors against current data (new orbit elements, station
 	// outages) on activities that have not happened yet.
+	// Issues a fault item above already explains are not repeated: the
+	// operator sees the root cause once, with its runbook.
+	explained := map[string]bool{}
+	for _, at := range rep.Attention {
+		if at.FaultID != "" {
+			for _, id := range at.ActivityIDs {
+				explained[id] = true
+			}
+		}
+	}
+	faultCodes := map[string]bool{"satellite_safe_mode": true, "payload_unavailable": true, "uplink_link_loss": true,
+		"control_system_unavailable": true, "station_outage": true, "clock_offset": true, "downlink_degraded": true, "partial_uplink_risk": true}
 	var invalid, reasons []string
 	for _, is := range validation.Issues {
 		if is.Severity != SeverityError {
 			continue
 		}
+		byFault := faultCodes[is.Code] && !slices.ContainsFunc(is.ActivityIDs, func(id string) bool { return !explained[id] })
 		hit := false
 		for _, id := range is.ActivityIDs {
 			if s := rep.States[id]; s == ActPlanned || s == ActOnBoard {
@@ -178,7 +307,7 @@ func Reconcile(p Plan, statuses []ExecutionStatus, validation ValidationReport, 
 				}
 			}
 		}
-		if hit && !slices.Contains(reasons, is.Message) {
+		if hit && !byFault && !slices.Contains(reasons, is.Message) {
 			reasons = append(reasons, is.Message)
 		}
 	}
@@ -196,6 +325,9 @@ func Reconcile(p Plan, statuses []ExecutionStatus, validation ValidationReport, 
 		why := strings.Join(reasons[:min(2, len(reasons))], "; ")
 		if len(reasons) > 2 {
 			why += fmt.Sprintf("; and %d more", len(reasons)-2)
+		}
+		if why == "" {
+			why = "the open faults above make them fail; create a recovery revision to re-plan them"
 		}
 		rep.Attention = append(rep.Attention, Attention{
 			Severity: SeverityError, Code: "plan_invalidated", ActivityIDs: invalid, Action: "revise",
@@ -226,6 +358,8 @@ func activityState(a Activity, statuses []ExecutionStatus, now time.Time) Activi
 				switch b.State {
 				case BatchOnBoard:
 					return ActCompleted
+				case BatchPartial:
+					return ActDegraded
 				case BatchFailed:
 					return ActFailed
 				case BatchCancelled:
@@ -256,6 +390,7 @@ func activityState(a Activity, statuses []ExecutionStatus, now time.Time) Activi
 			}
 			return n
 		}
+		done := count(CmdExecuted) + count(CmdDegraded)
 		switch {
 		case count(CmdFailed) > 0:
 			return ActFailed
@@ -263,9 +398,11 @@ func activityState(a Activity, statuses []ExecutionStatus, now time.Time) Activi
 			return ActMissed
 		case count(CmdCancelled) == len(states):
 			return ActCancelled
+		case done == len(states) && count(CmdDegraded) > 0:
+			return ActDegraded
 		case count(CmdExecuted) == len(states):
 			return ActCompleted
-		case count(CmdExecuted) > 0:
+		case done > 0:
 			return ActInProgress
 		case count(CmdOnBoard) == len(states):
 			return ActOnBoard
@@ -325,6 +462,27 @@ func commandDetail(activityID string, statuses []ExecutionStatus) string {
 		}
 	}
 	return "execution error"
+}
+
+func commandDetailState(activityID string, statuses []ExecutionStatus, state CommandState) string {
+	for _, st := range statuses {
+		for _, c := range st.Commands {
+			if c.ActivityID == activityID && c.State == state && c.Detail != "" {
+				return c.Detail
+			}
+		}
+	}
+	return "impaired execution"
+}
+
+func (t ActivityType) degradedConsequence() string {
+	switch t {
+	case ActivityImaging:
+		return "Check product quality; re-task the order if it is unusable."
+	case ActivityDownlink:
+		return "Data is left on board; book an extra downlink before the recorder fills."
+	}
+	return ""
 }
 
 func (t ActivityType) failCode() string { return string(t) + "_failed" }

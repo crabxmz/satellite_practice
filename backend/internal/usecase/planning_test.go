@@ -24,19 +24,30 @@ var now = time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
 type env struct {
 	pl      *usecase.Planner
 	scs     *controlsystem.Simulated
-	outages *repository.Outages
+	outages *repository.Faults
 	sats    *repository.Static
+	plans   *repository.Plans
 	clock   time.Time
 }
 
 func newEnv(t *testing.T, uplinkFail, payloadFail float64) *env {
 	t.Helper()
-	e := &env{clock: now, outages: repository.NewOutages(), sats: repository.NewDemo()}
+	e := &env{clock: now, outages: repository.NewFaults(), sats: repository.NewDemo(), plans: repository.NewPlans()}
 	clock := func() time.Time { return e.clock }
 	svc := usecase.NewService(e.sats, repository.NewDemoStations(), propagator.SGP4{}, usecase.WithClock(clock))
-	e.scs = controlsystem.NewSimulated(controlsystem.Config{Now: clock, UplinkFailRate: uplinkFail, PayloadFailRate: payloadFail, Outages: e.outages})
-	e.pl = usecase.NewPlanner(svc, repository.NewDemoTargets(), repository.NewPlans(), e.scs, e.outages, domain.DefaultLimits())
+	e.scs = controlsystem.NewSimulated(controlsystem.Config{Now: clock, UplinkFailRate: uplinkFail, PayloadFailRate: payloadFail, Faults: e.outages})
+	e.pl = usecase.NewPlanner(svc, repository.NewDemoTargets(), e.plans, e.scs, e.outages, domain.DefaultLimits())
 	return e
+}
+
+// forcePending writes an outbox entry directly, as if the process crashed
+// right after calling the control system.
+func forcePending(e *env, planID string) error {
+	_, err := e.plans.Update(context.Background(), planID, -1, func(pl *domain.Plan) error {
+		pl.Pending = &domain.PendingRegistration{Checksum: pl.CommandChecksum, RequestedBy: "bob", RequestedAt: e.clock}
+		return nil
+	})
+	return err
 }
 
 func newPlanner(t *testing.T) (*usecase.Planner, *controlsystem.Simulated) {

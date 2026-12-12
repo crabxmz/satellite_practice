@@ -30,6 +30,15 @@ const execution: Execution = {
   attention: [
     {
       severity: "error",
+      code: "safe_mode",
+      message: "Spacecraft safe mode · SAR-DEMO-1 since 10:00Z (battery undervoltage).",
+      activityIds: ["A-2"],
+      action: "resolve_fault",
+      faultId: "FLT-001",
+      runbook: ["Page the spacecraft engineer.", "Mark resolved when NOMINAL."],
+    },
+    {
+      severity: "error",
       code: "imaging_failed",
       message: "Acquisition of Tokyo Bay port on SAR-DEMO-1 failed: SAR_ACQ_START reported \"payload fault\".",
       activityIds: ["A-1"],
@@ -44,14 +53,24 @@ const execution: Execution = {
   ],
 };
 
+const FAULTS = [
+  { id: "FLT-001", kind: "safe_mode", satelliteId: 99001, from: "2026-12-10T10:00:00Z", reason: "battery undervoltage", status: "active", createdBy: "ops" },
+];
+const CATALOG = [
+  { kind: "station_outage", title: "Ground station outage", category: "Ground segment", scope: "station", severity: "error", detection: "d", effect: "Uplinks and downlinks fail.", runbook: ["a", "b"] },
+  { kind: "safe_mode", title: "Spacecraft safe mode", category: "Spacecraft", scope: "satellite", severity: "error", detection: "d", effect: "The on-board timeline is flushed.", runbook: ["a", "b"] },
+];
+const CRAFT = [{ satelliteId: 99001, mode: "SAFE", storageMB: 6000, capacityMB: 64000, clockOffsetSec: 0, payloadOk: true, asOf: "2026-12-10T10:05:00Z", stale: false }];
+const ALERTS = [{ id: 7, time: "2026-12-10T10:01:00Z", planId: "PLN-0001", severity: "error", code: "safe_mode", message: "Safe mode on SAR-DEMO-1", activityIds: [] }];
+
 function fakeApi() {
-  const calls: { method: string; url: string; operator?: string }[] = [];
+  const calls: { method: string; url: string; operator?: string; body?: string }[] = [];
   vi.stubGlobal(
     "fetch",
     vi.fn(async (url: string, init: RequestInit = {}) => {
       const method = init.method ?? "GET";
       const path = url.split("?")[0]!;
-      calls.push({ method, url, operator: (init.headers as Record<string, string> | undefined)?.["X-Operator"] });
+      calls.push({ method, url, operator: (init.headers as Record<string, string> | undefined)?.["X-Operator"], body: init.body as string | undefined });
       const routes: Record<string, () => Response> = {
         "GET /api/v1/plans": () => json([summary]),
         [`GET /api/v1/plans/${plan.id}`]: () => json(plan),
@@ -60,8 +79,13 @@ function fakeApi() {
         "GET /api/v1/satellites": () => json([makeSatellite()]),
         "GET /api/v1/groundstations": () => json(STATIONS),
         "GET /api/v1/targets": () => json(TARGETS),
-        "GET /api/v1/outages": () => json([{ id: "OUT-1", stationId: "svb", from: "2026-12-10T11:00:00Z", to: "2026-12-10T13:00:00Z", reason: "snow" }]),
-        "POST /api/v1/outages": () => json({ id: "OUT-2" }, 201),
+        "GET /api/v1/faults": () => json(FAULTS),
+        "GET /api/v1/faults/catalog": () => json(CATALOG),
+        "POST /api/v1/faults": () => json({ ...FAULTS[0], id: "FLT-009" }, 201),
+        "POST /api/v1/faults/FLT-001/resolve": () => json({ ...FAULTS[0], status: "resolved", resolvedBy: "ops" }),
+        "GET /api/v1/spacecraft": () => json(CRAFT),
+        "GET /api/v1/alerts": () => json(ALERTS),
+        "POST /api/v1/alerts/7/ack": () => json({ ...ALERTS[0], ackedBy: "ops" }),
       };
       return routes[`${method} ${path}`]?.() ?? json({ error: { code: "not_found", message: path } }, 404);
     }),
@@ -101,12 +125,35 @@ describe("OperationsView", () => {
     expect(within(screen.getByRole("table", { name: "Event log" })).getAllByRole("row")).toHaveLength(1);
   });
 
-  it("declares a station outage as the current operator", async () => {
+  it("injects a fault from the catalog as the signed-in operator", async () => {
     const calls = fakeApi();
     render(<OperationsView operator="ops" now={new Date("2026-12-10T10:05:00Z")} onOpenPlan={() => {}} />);
-    await screen.findByText(/snow/);
-    await userEvent.click(await screen.findByRole("button", { name: "Declare outage" }));
-    const post = calls.find((c) => c.method === "POST" && c.url.endsWith("/outages"))!;
+    const panel = await screen.findByRole("region", { name: "Faults" });
+    await userEvent.selectOptions(within(panel).getByLabelText("Fault type"), "safe_mode");
+    expect(within(panel).getByText(/timeline is flushed/)).toBeInTheDocument(); // effect shown before injecting
+    await userEvent.click(within(panel).getByRole("button", { name: "Inject fault" }));
+    const post = calls.find((c) => c.method === "POST" && c.url.endsWith("/faults"))!;
     expect(post.operator).toBe("ops");
+    expect(JSON.parse(post.body!)).toMatchObject({ kind: "safe_mode", satelliteId: 99001, durationMinutes: 120 });
+  });
+
+  it("shows the runbook on fault attention items and resolves the fault", async () => {
+    const calls = fakeApi();
+    render(<OperationsView operator="ops" now={new Date("2026-12-10T10:05:00Z")} onOpenPlan={() => {}} />);
+    const attention = await screen.findByRole("region", { name: "Needs attention" });
+    expect(await within(attention).findByText(/Runbook \(2 steps\)/)).toBeInTheDocument();
+    await userEvent.click(within(attention).getByRole("button", { name: "Mark fault resolved" }));
+    expect(calls.some((c) => c.method === "POST" && c.url.endsWith("/faults/FLT-001/resolve"))).toBe(true);
+  });
+
+  it("shows spacecraft telemetry, fault marks on the timeline and alerts", async () => {
+    const calls = fakeApi();
+    render(<OperationsView operator="ops" now={new Date("2026-12-10T10:05:00Z")} onOpenPlan={() => {}} />);
+    const strip = await screen.findByLabelText("Spacecraft telemetry");
+    expect(await within(strip).findByText("SAFE")).toBeInTheDocument();
+    expect((await screen.findAllByTestId("fault-band")).some((b) => b.dataset.kind === "safe_mode")).toBe(true);
+    const alerts = await screen.findByRole("region", { name: "Alerts" });
+    await userEvent.click(within(alerts).getByRole("button", { name: "Acknowledge" }));
+    expect(calls.some((c) => c.method === "POST" && c.url.endsWith("/alerts/7/ack"))).toBe(true);
   });
 });

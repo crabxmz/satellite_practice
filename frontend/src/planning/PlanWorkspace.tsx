@@ -12,6 +12,8 @@ import { CommandTable, HistoryPanel, IssuesPanel, StorageChart } from "./Panels"
 import { PlanTimeline, type Highlight, type TimelineSatellite } from "./PlanTimeline";
 import { planActions, plannedOrders, severityByActivity } from "./rules";
 import { useTimelineView, ZoomControls } from "./useTimelineView";
+import { faultLabel, relevantFaults } from "../lib/faults";
+import type { Fault } from "../api/planTypes";
 
 type Tab = "issues" | "commands" | "storage" | "history";
 type Notice = { kind: "ok" | "error" | "info"; text: string };
@@ -27,6 +29,7 @@ interface Props {
 
 export function PlanWorkspace({ operator, now, focusPlanId }: Props) {
   const plans = usePolling((s) => api.plans(s), REFRESH_MS);
+  const faultsQ = usePolling((s) => api.faults(s), 10_000);
   const targetsQ = usePolling((s) => api.targets(s), 10 * 60_000);
   const stationsQ = usePolling((s) => api.groundStations(s), 10 * 60_000);
   const fleetQ = usePolling((s) => api.satellites(s), 60_000);
@@ -208,8 +211,19 @@ export function PlanWorkspace({ operator, now, focusPlanId }: Props) {
 
   const approve = () =>
     plan && mutate(() => api.approve(operator, plan.id, plan.version), "Plan approved. Command sequence frozen and ready to register.").then((v) => v && setTab("commands"));
-  const register = () =>
-    plan && mutate(() => api.register(operator, plan.id, plan.version), "Command sequence registered with the satellite control system.");
+  const register = async () => {
+    if (!plan) return;
+    const v = await mutate(() => api.register(operator, plan.id, plan.version));
+    if (!v) return;
+    setNotice(
+      v.pendingRegistration
+        ? {
+            kind: "info",
+            text: `Control system unreachable: registration queued (attempt ${v.pendingRegistration.attempts}). It is recorded and will be retried automatically; you will see it here once confirmed.`,
+          }
+        : { kind: "ok", text: "Command sequence registered with the satellite control system." },
+    );
+  };
   const revise = async () => {
     if (!plan) return;
     setBusy(true);
@@ -293,6 +307,11 @@ export function PlanWorkspace({ operator, now, focusPlanId }: Props) {
             {plan && (
               <>
                 <span className={`status-badge ${plan.status}`}>{plan.status}</span>
+                {plan.pendingRegistration && (
+                  <span className="status-badge queued" title={plan.pendingRegistration.lastError}>
+                    registration queued · attempt {plan.pendingRegistration.attempts}
+                  </span>
+                )}
                 <span className="hint">
                   v{plan.version} · {utcDateTime(plan.start)} → {utcDateTime(plan.end)} · edited by {plan.contributors.join(", ")}
                   {plan.approvedBy && ` · approved by ${plan.approvedBy}`}
@@ -354,6 +373,7 @@ export function PlanWorkspace({ operator, now, focusPlanId }: Props) {
                 : actions.register.reason}
             </p>
           )}
+          {plan && <FaultBanner plan={plan} faults={faultsQ.data ?? []} onReveal={(t) => reveal(t)} nameOf={nameOf} />}
           {notice && (
             <div className={`notice ${notice.kind}`} role={notice.kind === "error" ? "alert" : "status"}>
               <span>{notice.text}</span>
@@ -389,6 +409,7 @@ export function PlanWorkspace({ operator, now, focusPlanId }: Props) {
               now={now}
               view={view}
               onViewChange={setView}
+              faults={faultsQ.data}
             />
           </section>
         )}
@@ -482,5 +503,28 @@ function NewPlanForm({ onCreate, onCancel, busy }: { onCreate: (name: string, ho
         Cancel
       </button>
     </form>
+  );
+}
+
+/** Known faults overlapping the plan window, so planners see them before validation does. */
+function FaultBanner({ plan, faults, onReveal, nameOf }: { plan: PlanView; faults: Fault[]; onReveal: (t: number) => void; nameOf: (id: number) => string }) {
+  const open = relevantFaults(
+    faults.filter((f) => f.status === "active" || f.status === "scheduled" || f.kind === "ephemeris_error"),
+    Date.parse(plan.start),
+    Date.parse(plan.end),
+  );
+  if (open.length === 0) return null;
+  return (
+    <div className="fault-banner" role="note" aria-label="Faults affecting this plan">
+      <span>
+        ⚠ {open.length} known fault{open.length > 1 ? "s" : ""} in this plan window:
+      </span>
+      {open.map((f) => (
+        <button key={f.id} type="button" className={`fault-chip ${f.kind}`} onClick={() => onReveal(Date.parse(f.from))} title={f.reason}>
+          {faultLabel(f)}
+          {f.satelliteId ? ` · ${nameOf(f.satelliteId)}` : f.stationId ? ` · ${f.stationId}` : ""}
+        </button>
+      ))}
+    </div>
   );
 }

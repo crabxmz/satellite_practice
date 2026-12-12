@@ -25,6 +25,10 @@ type Config struct {
 	ClockSpeed float64
 	// DataSource names the orbit data source shown in the UI.
 	DataSource func() string
+	// Auth, when set, requires a signed-in operator for every change.
+	Auth *Auth
+	// Ready reports whether the service has finished starting (readiness).
+	Ready func() bool
 }
 
 // NewRouter builds the HTTP handler with all routes and middleware. The
@@ -46,6 +50,17 @@ func NewRouter(svc Tracker, planner PlanningService, log *slog.Logger, cfg Confi
 
 	api := http.NewServeMux()
 	api.HandleFunc("GET /api/v1/healthz", h.health)
+	api.HandleFunc("GET /api/v1/readyz", func(w http.ResponseWriter, _ *http.Request) {
+		if cfg.Ready != nil && !cfg.Ready() {
+			writeError(w, http.StatusServiceUnavailable, "starting", "loading orbit data and seeding plans")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
+	})
+	sess := &sessionHandlers{auth: cfg.Auth}
+	api.HandleFunc("POST /api/v1/session", sess.create)
+	api.HandleFunc("GET /api/v1/session", sess.get)
+	api.HandleFunc("DELETE /api/v1/session", sess.remove)
 	api.HandleFunc("GET /api/v1/clock", h.clock)
 	api.HandleFunc("GET /api/v1/satellites", h.listSatellites)
 	api.HandleFunc("GET /api/v1/satellites/{id}", h.getSatellite)
@@ -74,13 +89,20 @@ func NewRouter(svc Tracker, planner PlanningService, log *slog.Logger, cfg Confi
 		api.HandleFunc("POST /api/v1/plans/{id}/revisions", p.revise)
 		api.HandleFunc("GET /api/v1/plans/{id}/diff", p.diff)
 		api.HandleFunc("GET /api/v1/plans/{id}/commands", p.commands)
+		api.HandleFunc("GET /api/v1/faults/catalog", p.faultCatalog)
+		api.HandleFunc("GET /api/v1/faults", p.listFaults)
+		api.HandleFunc("POST /api/v1/faults", p.injectFault)
+		api.HandleFunc("POST /api/v1/faults/{fid}/resolve", p.resolveFault)
+		api.HandleFunc("GET /api/v1/spacecraft", p.spacecraft)
+		api.HandleFunc("GET /api/v1/alerts", p.alerts)
+		api.HandleFunc("POST /api/v1/alerts/{aid}/ack", p.ackAlert)
 	}
 	api.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "no such endpoint")
 	})
 
 	root := http.NewServeMux()
-	root.Handle("/api/", withTimeout(cfg.RequestTimeout, api))
+	root.Handle("/api/", withTimeout(cfg.RequestTimeout, authenticate(cfg.Auth, api)))
 	if cfg.StaticDir != "" {
 		root.Handle("/", spa(cfg.StaticDir))
 	}
@@ -105,7 +127,7 @@ func cors(origin string, next http.Handler) http.Handler {
 		w.Header().Set("Vary", "Origin")
 		if r.Method == http.MethodOptions {
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Operator")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Operator")
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}

@@ -30,6 +30,12 @@ type PlanningService interface {
 	AddOutage(ctx context.Context, actor, stationID string, from, to time.Time, reason string) (domain.Outage, error)
 	RemoveOutage(ctx context.Context, actor, id string) error
 	ApplyOrbitUpdate(ctx context.Context, actor string, satID int, shiftSec float64) (domain.Satellite, error)
+	Faults(ctx context.Context) ([]domain.Fault, error)
+	InjectFault(ctx context.Context, actor string, req usecase.FaultRequest) (domain.Fault, error)
+	ResolveFault(ctx context.Context, actor, id string) (domain.Fault, error)
+	Spacecraft(ctx context.Context) ([]domain.SpacecraftState, error)
+	Alerts(afterID int) []usecase.Alert
+	AckAlert(actor string, id int) (usecase.Alert, error)
 	Approve(ctx context.Context, actor, planID string, version int) (usecase.PlanView, error)
 	Register(ctx context.Context, actor, planID string, version int) (usecase.PlanView, error)
 	Revise(ctx context.Context, actor, planID string) (usecase.PlanView, error)
@@ -41,10 +47,6 @@ type planHandlers struct {
 	*handlers
 	svc PlanningService
 }
-
-// operator identifies the person acting. In production this would come
-// from an authenticated session (e.g. OIDC), never from a header.
-func operator(r *http.Request) string { return r.Header.Get("X-Operator") }
 
 func (h *planHandlers) targets(w http.ResponseWriter, r *http.Request) {
 	list, err := h.svc.Targets(r.Context())
@@ -216,6 +218,12 @@ func (h *planHandlers) register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	v, err := h.svc.Register(r.Context(), operator(r), r.PathValue("id"), req.Version)
+	if errors.Is(err, domain.ErrRegistrationQueued) && v.Plan.ID != "" {
+		// Accepted for processing: recorded in the outbox, the control
+		// system will get it when it is reachable again.
+		writeJSON(w, http.StatusAccepted, toPlanView(v))
+		return
+	}
 	h.respondView(w, r, v, err, http.StatusOK)
 }
 
@@ -350,6 +358,10 @@ func (h *planHandlers) failPlan(w http.ResponseWriter, r *http.Request, err erro
 	switch {
 	case errors.Is(err, domain.ErrRegistrationWindowClosed):
 		writeError(w, http.StatusConflict, "registration_window_closed", err.Error())
+	case errors.Is(err, domain.ErrScheduleConflict):
+		writeError(w, http.StatusConflict, "schedule_conflict", err.Error())
+	case errors.Is(err, domain.ErrControlSystemUnavailable), errors.Is(err, domain.ErrRegistrationQueued):
+		writeError(w, http.StatusServiceUnavailable, "control_system_unavailable", err.Error())
 	case errors.Is(err, domain.ErrRegistrationRejected):
 		writeError(w, http.StatusUnprocessableEntity, "registration_rejected", err.Error())
 	case errors.As(err, &regBlocked):
@@ -361,7 +373,7 @@ func (h *planHandlers) failPlan(w http.ResponseWriter, r *http.Request, err erro
 		writeError(w, http.StatusConflict, "version_conflict", err.Error())
 	case errors.Is(err, domain.ErrFourEyes):
 		writeError(w, http.StatusForbidden, "four_eyes", err.Error())
-	case errors.Is(err, domain.ErrInvalidState):
+	case errors.Is(err, domain.ErrInvalidState), errors.Is(err, domain.ErrFaultResolved):
 		writeError(w, http.StatusConflict, "invalid_state", err.Error())
 	case errors.As(err, &blocked):
 		writeJSON(w, http.StatusUnprocessableEntity, approvalBlockedDTO{
@@ -371,4 +383,104 @@ func (h *planHandlers) failPlan(w http.ResponseWriter, r *http.Request, err erro
 	default:
 		h.fail(w, r, err)
 	}
+}
+
+// --- faults, spacecraft, alerts -------------------------------------------------
+
+func (h *planHandlers) faultCatalog(w http.ResponseWriter, _ *http.Request) {
+	out := make([]faultSpecDTO, len(domain.FaultCatalog))
+	for i, s := range domain.FaultCatalog {
+		out[i] = toFaultSpec(s)
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *planHandlers) listFaults(w http.ResponseWriter, r *http.Request) {
+	list, err := h.svc.Faults(r.Context())
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	out := make([]faultDTO, len(list))
+	for i, f := range list {
+		out[i] = toFault(f, h.now())
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+type faultReq struct {
+	Kind            string     `json:"kind"`
+	SatelliteID     int        `json:"satelliteId,omitempty"`
+	StationID       string     `json:"stationId,omitempty"`
+	From            *time.Time `json:"from,omitempty"`
+	DurationMinutes float64    `json:"durationMinutes"`
+	Magnitude       float64    `json:"magnitude,omitempty"`
+	Reason          string     `json:"reason,omitempty"`
+}
+
+func (h *planHandlers) injectFault(w http.ResponseWriter, r *http.Request) {
+	var req faultReq
+	if !h.decode(w, r, &req) {
+		return
+	}
+	fr := usecase.FaultRequest{
+		Kind: domain.FaultKind(req.Kind), SatelliteID: req.SatelliteID, StationID: req.StationID,
+		Duration: time.Duration(req.DurationMinutes * float64(time.Minute)), Magnitude: req.Magnitude, Reason: req.Reason,
+	}
+	if req.From != nil {
+		fr.From = *req.From
+	}
+	f, err := h.svc.InjectFault(r.Context(), operator(r), fr)
+	if err != nil {
+		h.failPlan(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, toFault(f, h.now()))
+}
+
+func (h *planHandlers) resolveFault(w http.ResponseWriter, r *http.Request) {
+	f, err := h.svc.ResolveFault(r.Context(), operator(r), r.PathValue("fid"))
+	if err != nil {
+		h.failPlan(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, toFault(f, h.now()))
+}
+
+func (h *planHandlers) spacecraft(w http.ResponseWriter, r *http.Request) {
+	list, err := h.svc.Spacecraft(r.Context())
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	out := make([]spacecraftDTO, len(list))
+	for i, s := range list {
+		out[i] = spacecraftDTO{SatelliteID: s.SatelliteID, Mode: s.Mode, StorageMB: s.StorageMB, CapacityMB: s.CapacityMB,
+			ClockOffsetSec: s.ClockOffsetSec, PayloadOK: s.PayloadOK, AsOf: s.AsOf, Stale: s.Stale}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *planHandlers) alerts(w http.ResponseWriter, r *http.Request) {
+	after, _ := strconv.Atoi(r.URL.Query().Get("after"))
+	list := h.svc.Alerts(after)
+	out := make([]alertDTO, len(list))
+	for i, a := range list {
+		out[i] = toAlert(a)
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *planHandlers) ackAlert(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.Atoi(r.PathValue("aid"))
+	if err != nil {
+		h.badRequest(w, "alert id must be a number")
+		return
+	}
+	a, err := h.svc.AckAlert(operator(r), id)
+	if err != nil {
+		h.failPlan(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, toAlert(a))
 }

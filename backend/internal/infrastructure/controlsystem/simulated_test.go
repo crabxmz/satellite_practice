@@ -32,12 +32,12 @@ func scenario() usecase.RegistrationRequest {
 type harness struct {
 	now     time.Time
 	sim     *Simulated
-	outages *repository.Outages
+	outages *repository.Faults
 }
 
 func newHarness(uplinkFail, payloadFail float64) *harness {
-	h := &harness{now: t0, outages: repository.NewOutages()}
-	h.sim = NewSimulated(Config{Now: func() time.Time { return h.now }, UplinkFailRate: uplinkFail, PayloadFailRate: payloadFail, Outages: h.outages})
+	h := &harness{now: t0, outages: repository.NewFaults()}
+	h.sim = NewSimulated(Config{Now: func() time.Time { return h.now }, UplinkFailRate: uplinkFail, PayloadFailRate: payloadFail, Faults: h.outages})
 	return h
 }
 
@@ -92,7 +92,7 @@ func TestNominalExecution(t *testing.T) {
 func TestStationOutageFailsUplinkAndCommandsAreSkipped(t *testing.T) {
 	h := newHarness(0, 0)
 	id, _ := h.sim.Register(context.Background(), scenario())
-	h.outages.Add(context.Background(), domain.Outage{StationID: "tky", From: t0.Add(5 * time.Minute), To: t0.Add(15 * time.Minute), Reason: "power failure"})
+	h.outages.Add(context.Background(), domain.Fault{Kind: domain.FaultStationOutage, StationID: "tky", From: t0.Add(5 * time.Minute), To: t0.Add(15 * time.Minute), Reason: "power failure"})
 	h.now = t0.Add(2 * time.Hour)
 	st := h.status(t, id)
 	if st.Batches[0].State != domain.BatchFailed || st.Batches[0].Detail == "" {
@@ -108,7 +108,7 @@ func TestStationOutageFailsUplinkAndCommandsAreSkipped(t *testing.T) {
 func TestDownlinkFailsWhenStationDown(t *testing.T) {
 	h := newHarness(0, 0)
 	id, _ := h.sim.Register(context.Background(), scenario())
-	h.outages.Add(context.Background(), domain.Outage{StationID: "svb", From: t0.Add(50 * time.Minute), To: t0.Add(90 * time.Minute), Reason: "snow on antenna"})
+	h.outages.Add(context.Background(), domain.Fault{Kind: domain.FaultStationOutage, StationID: "svb", From: t0.Add(50 * time.Minute), To: t0.Add(90 * time.Minute), Reason: "snow on antenna"})
 	h.now = t0.Add(2 * time.Hour)
 	if s := states(h.status(t, id)); s[4] != domain.CmdFailed || s[2] != domain.CmdExecuted {
 		t.Errorf("states = %v", s)

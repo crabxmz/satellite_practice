@@ -2,7 +2,8 @@ import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerE
 import { scaleTime } from "d3-scale";
 import { utcFormat } from "d3-time-format";
 
-import type { Activity, ActivityState, PlanView, Proposal, Severity, Target } from "../api/planTypes";
+import type { Activity, ActivityState, Fault, PlanView, Proposal, Severity, Target } from "../api/planTypes";
+import { FAULT_SCOPE, faultLabel, faultOverlaps } from "../lib/faults";
 import type { GroundStation } from "../api/types";
 import { useElementWidth } from "../hooks/usePolling";
 import { rgb, type RGB } from "../lib/colors";
@@ -38,6 +39,8 @@ interface Props {
   onViewChange: (v: [Date, Date]) => void;
   /** Execution states from telemetry; when present, bars show what actually happened. */
   states?: Record<string, ActivityState>;
+  /** Known faults, drawn on the rows and contacts they affect. */
+  faults?: Fault[];
 }
 
 const LABEL_W = 110;
@@ -53,7 +56,7 @@ const NUDGE_MS = 10_000;
 
 export const ACTIVITY_COLORS = { imaging: "#f59e0b", downlink: "#38bdf8", uplink: "#a78bfa" } as const;
 const fmtTick = utcFormat("%H:%M");
-const STATE_GLYPH: Partial<Record<ActivityState, string>> = { completed: "✓", failed: "✕", missed: "⊘", cancelled: "–", in_progress: "▶", on_board: "●" };
+const STATE_GLYPH: Partial<Record<ActivityState, string>> = { degraded: "◐", completed: "✓", failed: "✕", missed: "⊘", cancelled: "–", in_progress: "▶", on_board: "●" };
 
 interface Drag {
   id: string;
@@ -70,7 +73,7 @@ interface Drag {
  * operator sees what is wrong where it is wrong.
  */
 export function PlanTimeline(props: Props) {
-  const { plan, satellites, stations, targets, proposals, severities, highlight, selectedId, onSelect, editable, onMove, now, view, onViewChange, states } =
+  const { plan, satellites, stations, targets, proposals, severities, highlight, selectedId, onSelect, editable, onMove, now, view, onViewChange, states, faults = [] } =
     props;
   const canEdit = (a: Activity) => editable && !a.locked;
   const [ref, width] = useElementWidth<HTMLDivElement>(900);
@@ -203,15 +206,62 @@ export function PlanTimeline(props: Props) {
             />
           )}
 
+          {/* system-wide faults: shade the whole plot */}
+          {faults
+            .filter((f) => FAULT_SCOPE[f.kind] === "system" && faultOverlaps(f, view[0].getTime(), view[1].getTime()))
+            .map((f) => {
+              const x0 = Math.max(LABEL_W, x(new Date(f.from)));
+              const x1 = f.end ? x(new Date(f.end)) : width;
+              return (
+                <g key={f.id} data-testid="fault-band" data-kind={f.kind}>
+                  <rect x={x0} y={AXIS_H} width={Math.max(3, x1 - x0)} height={height - AXIS_H} className={`fault-band ${f.kind}`}>
+                    <title>{`${faultLabel(f)} · ${f.reason ?? ""}`}</title>
+                  </rect>
+                  <text x={x0 + 4} y={AXIS_H + 10} className="fault-label">
+                    {faultLabel(f)}
+                  </text>
+                </g>
+              );
+            })}
+          {/* satellite faults: band over that satellite's row */}
+          {faults
+            .filter((f) => FAULT_SCOPE[f.kind] === "satellite" && f.satelliteId && rowOf.has(f.satelliteId) && faultOverlaps(f, view[0].getTime() - 1, view[1].getTime()))
+            .map((f) => {
+              const row = rowOf.get(f.satelliteId!)!;
+              const x0 = Math.max(LABEL_W, x(new Date(f.from)));
+              const instant = f.kind === "ephemeris_error";
+              const x1 = instant ? x0 + 2 : f.end ? x(new Date(f.end)) : width;
+              const y = AXIS_H + row * ROW_H + 1;
+              return (
+                <g key={f.id} data-testid="fault-band" data-kind={f.kind}>
+                  <rect x={x0} y={y} width={Math.max(2, x1 - x0)} height={ROW_H - 2} className={`fault-band ${f.kind}`}>
+                    <title>{`${faultLabel(f)} · ${f.reason ?? ""}`}</title>
+                  </rect>
+                  <text x={x0 + 4} y={y + ROW_H - 6} className="fault-label">
+                    {faultLabel(f)}
+                  </text>
+                </g>
+              );
+            })}
           {plan.contacts
             .filter((c) => rowOf.has(c.satelliteId) && visible(c.aos, c.los))
             .map((c) => {
               const x0 = x(new Date(c.aos));
               const w = Math.max(2, x(new Date(c.los)) - x0);
+              const hit = faults.find(
+                (f) => FAULT_SCOPE[f.kind] === "station" && f.stationId === c.stationId && faultOverlaps(f, Date.parse(c.aos), Date.parse(c.los)),
+              );
               return (
-                <g key={`${c.satelliteId}-${c.stationId}-${c.aos}`} data-testid="contact-bar">
-                  <rect x={x0} y={AXIS_H + rowOf.get(c.satelliteId)! * ROW_H + CONTACT_Y} width={w} height={CONTACT_H} rx={2} className="contact-bar">
-                    <title>{`${c.stationName} contact\n${utcTime(c.aos)}–${utcTime(c.los)}Z · max el ${c.maxElevationDeg.toFixed(0)}°`}</title>
+                <g key={`${c.satelliteId}-${c.stationId}-${c.aos}`} data-testid="contact-bar" data-fault={hit?.kind}>
+                  <rect
+                    x={x0}
+                    y={AXIS_H + rowOf.get(c.satelliteId)! * ROW_H + CONTACT_Y}
+                    width={w}
+                    height={CONTACT_H}
+                    rx={2}
+                    className={`contact-bar${hit ? ` fault ${hit.kind}` : ""}`}
+                  >
+                    <title>{`${c.stationName} contact\n${utcTime(c.aos)}–${utcTime(c.los)}Z · max el ${c.maxElevationDeg.toFixed(0)}°${hit ? `\n⚠ ${faultLabel(hit)}${hit.reason ? ` (${hit.reason})` : ""}` : ""}`}</title>
                   </rect>
                   {w > 34 && (
                     <text x={x0 + 3} y={AXIS_H + rowOf.get(c.satelliteId)! * ROW_H + CONTACT_Y + 7.5} className="contact-label">

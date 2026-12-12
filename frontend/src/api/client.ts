@@ -1,5 +1,12 @@
 import type { ApiErrorBody, GroundStation, GroundTrack, PassesResponse, Satellite } from "./types";
+import { getToken } from "../lib/session";
 import type {
+  Alert,
+  Fault,
+  FaultKind,
+  FaultSpec,
+  Session,
+  SpacecraftState,
   Change,
   Execution,
   Outage,
@@ -45,7 +52,10 @@ async function request<T>(
 ): Promise<T> {
   const headers: Record<string, string> = { Accept: "application/json" };
   if (opts.body !== undefined) headers["Content-Type"] = "application/json";
-  if (opts.operator) headers["X-Operator"] = opts.operator;
+  const token = getToken();
+  if (token) headers["Authorization"] = `Bearer ${token}`;
+  // Only used when the server runs without authentication (development).
+  else if (opts.operator) headers["X-Operator"] = opts.operator;
   let res: Response;
   try {
     res = await fetch(buildUrl(path, opts.query), {
@@ -130,6 +140,21 @@ export const api = {
   removeOutage: (operator: string, id: string) => request<{ status: string }>("DELETE", `/outages/${id}`, { operator }),
   orbitUpdate: (operator: string, satelliteId: number, alongTrackShiftSec: number) =>
     request<{ noradId: number }>("POST", `/satellites/${satelliteId}/orbit-update`, { operator, body: { alongTrackShiftSec } }),
+  // --- faults, telemetry, alerts, session ---
+  faultCatalog: (signal?: AbortSignal) => getJSON<FaultSpec[]>("/faults/catalog", undefined, signal),
+  faults: (signal?: AbortSignal) => getJSON<Fault[]>("/faults", undefined, signal),
+  injectFault: (
+    operator: string,
+    body: { kind: FaultKind; satelliteId?: number; stationId?: string; from?: Date; durationMinutes: number; magnitude?: number; reason?: string },
+  ) => request<Fault>("POST", "/faults", { operator, body: { ...body, from: body.from ? iso(body.from) : undefined } }),
+  resolveFault: (operator: string, id: string) => request<Fault>("POST", `/faults/${id}/resolve`, { operator }),
+  spacecraft: (signal?: AbortSignal) => getJSON<SpacecraftState[]>("/spacecraft", undefined, signal),
+  alerts: (signal?: AbortSignal) => getJSON<Alert[]>("/alerts", undefined, signal),
+  ackAlert: (operator: string, id: number) => request<Alert>("POST", `/alerts/${id}/ack`, { operator }),
+  session: (signal?: AbortSignal) => getJSON<Session>("/session", undefined, signal),
+  login: (username: string, password: string) =>
+    request<{ token: string; operator: string; expiresAt: string }>("POST", "/session", { body: { username, password } }),
+  logout: () => request<{ status: string }>("DELETE", "/session"),
   clock: (signal?: AbortSignal) => getJSON<{ now: string; speed: number; dataSource?: string }>("/clock", undefined, signal),
   approve: (operator: string, planId: string, version: number) =>
     request<PlanView>("POST", `/plans/${planId}/approve`, { operator, body: { version } }),

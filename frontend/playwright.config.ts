@@ -17,7 +17,7 @@ export default defineConfig({
   webServer: {
     command: "go run ./cmd/server",
     cwd: "../backend",
-    url: "http://localhost:8090/api/v1/healthz",
+    url: "http://localhost:8090/api/v1/readyz", // ready once plans are seeded
     timeout: 120_000,
     reuseExistingServer: false,
     env: {

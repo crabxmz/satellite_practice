@@ -25,6 +25,7 @@ type Service struct {
 	prop     Propagator
 	now      func() time.Time
 	workers  int
+	passes   passCache
 }
 
 // Option configures a Service.

@@ -100,6 +100,8 @@ export interface PlanSummary {
   registeredAt?: string;
   registrationId?: string;
   commandChecksum?: string;
+  /** Outbox entry: registration accepted but not yet confirmed by the control system. */
+  pendingRegistration?: { requestedBy: string; requestedAt: string; attempts: number; lastError?: string; lastAttempt?: string };
   /** Latest registration time (shortly before the first uplink pass). */
   registerBy?: string;
 }
@@ -138,8 +140,8 @@ export interface Command {
 
 // --- execution ---
 
-export type CommandState = "pending" | "on_board" | "executed" | "failed" | "skipped" | "cancelled";
-export type ActivityState = "planned" | "on_board" | "in_progress" | "completed" | "failed" | "missed" | "cancelled" | "unknown";
+export type CommandState = "pending" | "on_board" | "executed" | "degraded" | "failed" | "skipped" | "cancelled";
+export type ActivityState = "planned" | "on_board" | "in_progress" | "completed" | "degraded" | "failed" | "missed" | "cancelled" | "unknown";
 
 export interface UplinkBatch {
   uplinkId: string;
@@ -148,7 +150,7 @@ export interface UplinkBatch {
   start: string;
   end: string;
   commands: number;
-  state: "scheduled" | "on_board" | "failed" | "cancelled";
+  state: "scheduled" | "on_board" | "partial" | "failed" | "cancelled";
   detail?: string;
 }
 
@@ -167,7 +169,9 @@ export interface Attention {
   code: string;
   message: string;
   activityIds: string[];
-  action?: "revise";
+  action?: "revise" | "resolve_fault";
+  faultId?: string;
+  runbook?: string[];
 }
 
 export interface Execution {
@@ -195,4 +199,82 @@ export interface CommandSequence {
   checksum: string;
   preview: boolean;
   commands: Command[];
+}
+
+// --- faults ---
+
+export type FaultKind =
+  | "station_outage"
+  | "uplink_link_loss"
+  | "downlink_degraded"
+  | "partial_uplink"
+  | "clock_drift"
+  | "ephemeris_error"
+  | "control_system_outage"
+  | "payload_fault"
+  | "recorder_degraded"
+  | "safe_mode";
+
+export interface FaultSpec {
+  kind: FaultKind;
+  title: string;
+  category: string;
+  scope: "station" | "satellite" | "system";
+  severity: Severity;
+  detection: string;
+  effect: string;
+  runbook: string[];
+  magnitudeLabel?: string;
+  magnitudeUnit?: string;
+  magnitudeDefault?: number;
+  magnitudeMin?: number;
+  magnitudeMax?: number;
+  instant?: boolean;
+}
+
+export interface Fault {
+  id: string;
+  kind: FaultKind;
+  satelliteId?: number;
+  stationId?: string;
+  from: string;
+  to?: string;
+  /** Effective end (resolution or expected end); absent while open-ended. */
+  end?: string;
+  magnitude?: number;
+  reason?: string;
+  createdBy?: string;
+  resolvedAt?: string;
+  resolvedBy?: string;
+  status: "scheduled" | "active" | "resolved" | "ended";
+}
+
+export interface SpacecraftState {
+  satelliteId: number;
+  mode: "NOMINAL" | "SAFE";
+  storageMB: number;
+  capacityMB: number;
+  clockOffsetSec: number;
+  payloadOk: boolean;
+  asOf: string;
+  stale: boolean;
+}
+
+export interface Alert {
+  id: number;
+  time: string;
+  planId: string;
+  severity: Severity;
+  code: string;
+  message: string;
+  faultId?: string;
+  activityIds: string[];
+  ackedBy?: string;
+  ackedAt?: string;
+}
+
+export interface Session {
+  authEnabled: boolean;
+  operator: string;
+  accounts?: string[];
 }

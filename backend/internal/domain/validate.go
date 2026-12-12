@@ -89,6 +89,13 @@ type ValidationInput struct {
 	// External are activities of other registered plans: commitments this
 	// plan must not collide with (same satellite or same antenna).
 	External []ExternalActivity
+	// Faults are known anomalies (active or announced). Validation marks
+	// every activity they will affect.
+	Faults []Fault
+	// InitialStorageMB is the recorder fill reported by telemetry. A plan
+	// that starts now inherits it instead of assuming an empty recorder, so
+	// data left by a failed or degraded downlink gets planned for.
+	InitialStorageMB map[int]float64
 }
 
 // ExternalActivity is an activity owned by another registered plan.
@@ -153,6 +160,7 @@ func Validate(in ValidationInput) ValidationReport {
 	}
 	v.checkOrbitDataAge(acts)
 	v.checkOutages(acts)
+	v.checkFaults(acts)
 	v.checkExternal(acts)
 	v.checkUplinkCoverage(acts)
 	v.checkOverlaps(acts)
@@ -318,6 +326,59 @@ func (v *validator) checkExternal(acts []Activity) {
 				continue
 			}
 			break
+		}
+	}
+}
+
+// checkFaults marks every activity that a known fault will affect, using
+// the same codes the Operations view shows. New work gets an error (or a
+// warning for degradations). Committed work, which can no longer change,
+// gets a warning so a replacement can be planned.
+func (v *validator) checkFaults(acts []Activity) {
+	satName := func(id int) string { return v.in.Satellites[id].Name }
+	for _, a := range acts {
+		hit := func(kind FaultKind, station string) (Fault, bool) {
+			return FaultsDuring(v.in.Faults, kind, a.SatelliteID, station, a.Start, a.End)
+		}
+		report := func(sev Severity, code string, f Fault, format string, args ...any) {
+			if a.Locked {
+				sev, code = SeverityWarning, "committed_activity_at_risk"
+				format = "committed " + format + "; it cannot be changed, plan a replacement"
+			}
+			msg := fmt.Sprintf(format, args...)
+			if f.Reason != "" {
+				msg += " (" + f.Reason + ")"
+			}
+			v.add(sev, code, []string{a.ID}, "%s", msg)
+		}
+		if f, ok := hit(FaultSafeMode, ""); ok {
+			report(SeverityError, "satellite_safe_mode", f, "%s on %s falls in a safe-mode period from %s: commanding is rejected and the timeline is flushed",
+				a.Type, satName(a.SatelliteID), f.From.Format("15:04Z"))
+			continue
+		}
+		switch a.Type {
+		case ActivityImaging:
+			if f, ok := hit(FaultPayload, ""); ok {
+				report(SeverityError, "payload_unavailable", f, "acquisition on %s during a payload fault will fail", satName(a.SatelliteID))
+			}
+			if f, ok := hit(FaultClockDrift, ""); ok && math.Abs(f.Magnitude) > 1 {
+				report(SeverityWarning, "clock_offset", f, "acquisition on %s would run %+.1f s off (on-board clock offset, ~%.0f km along track); synchronise the clock first",
+					satName(a.SatelliteID), f.Magnitude, math.Abs(f.Magnitude)*7.5)
+			}
+		case ActivityUplink:
+			if f, ok := hit(FaultSCSOutage, ""); ok {
+				report(SeverityError, "control_system_unavailable", f, "uplink via %s falls in a control system outage: the batch cannot be sent", v.in.Stations[a.StationID].Name)
+			}
+			if f, ok := hit(FaultUplinkLoss, a.StationID); ok {
+				report(SeverityError, "uplink_link_loss", f, "uplink via %s falls in a link-loss period: it will not be acknowledged", v.in.Stations[a.StationID].Name)
+			}
+			if f, ok := FaultsDuring(v.in.Faults, FaultPartialUplink, a.SatelliteID, "", a.Start, a.End); ok {
+				report(SeverityWarning, "partial_uplink_risk", f, "uplink to %s may lose ~%.0f%% of its commands; schedule a redundant uplink", satName(a.SatelliteID), 100*f.Magnitude)
+			}
+		case ActivityDownlink:
+			if f, ok := hit(FaultDownlinkDegraded, a.StationID); ok {
+				report(SeverityWarning, "downlink_degraded", f, "downlink via %s will run at %.0f%% throughput", v.in.Stations[a.StationID].Name, 100*f.Magnitude)
+			}
 		}
 	}
 }
@@ -509,9 +570,12 @@ func (v *validator) simulateStorage(acts []Activity) []StorageProfile {
 	var out []StorageProfile
 	for _, id := range ids {
 		sat := v.in.Satellites[id]
-		used := 0.0
-		pts := []StoragePoint{{Time: v.in.Plan.Start, UsedMB: 0}}
+		used := v.in.InitialStorageMB[id]
+		pts := []StoragePoint{{Time: v.in.Plan.Start, UsedMB: used}}
 		var pending []string // imaging activities whose data is still on board
+		if used > 0 {
+			pending = append(pending, "")
+		}
 		for _, a := range bySat[id] {
 			pts = append(pts, StoragePoint{Time: a.Start, UsedMB: used})
 			switch a.Type {
@@ -519,12 +583,16 @@ func (v *validator) simulateStorage(acts []Activity) []StorageProfile {
 				used += lim.ImagingDataRateMBps[modeOrDefault(a.Mode)] * a.Duration().Seconds()
 				pending = append(pending, a.ID)
 				pts = append(pts, StoragePoint{Time: a.End, UsedMB: used})
-				if used > lim.StorageCapacityMB {
+				capMB := lim.StorageCapacityMB
+				if f, ok := FaultsAt(v.in.Faults, FaultRecorderDegraded, id, "", a.Start); ok {
+					capMB *= f.Magnitude
+				}
+				if used > capMB {
 					v.add(SeverityError, "storage_overflow", []string{a.ID},
-						"%s recorder would hold %.1f GB after this acquisition; capacity is %.0f GB — schedule a downlink first",
-						sat.Name, used/1000, lim.StorageCapacityMB/1000)
-				} else if used > 0.8*lim.StorageCapacityMB {
-					v.add(SeverityWarning, "storage_high", []string{a.ID}, "%s recorder reaches %.0f%% after this acquisition", sat.Name, 100*used/lim.StorageCapacityMB)
+						"%s recorder would hold %.1f GB after this acquisition; usable capacity is %.0f GB — schedule a downlink first",
+						sat.Name, used/1000, capMB/1000)
+				} else if used > 0.8*capMB {
+					v.add(SeverityWarning, "storage_high", []string{a.ID}, "%s recorder reaches %.0f%% after this acquisition", sat.Name, 100*used/capMB)
 				}
 			case ActivityDownlink:
 				if used == 0 {
@@ -532,9 +600,13 @@ func (v *validator) simulateStorage(acts []Activity) []StorageProfile {
 					pts = append(pts, StoragePoint{Time: a.End, UsedMB: 0})
 					continue
 				}
-				capacity := lim.DownlinkRateMBps * a.Duration().Seconds()
+				rate := lim.DownlinkRateMBps
+				if f, ok := FaultsDuring(v.in.Faults, FaultDownlinkDegraded, 0, a.StationID, a.Start, a.End); ok {
+					rate *= f.Magnitude
+				}
+				capacity := rate * a.Duration().Seconds()
 				if capacity >= used {
-					empty := a.Start.Add(time.Duration(used / lim.DownlinkRateMBps * float64(time.Second)))
+					empty := a.Start.Add(time.Duration(used / rate * float64(time.Second)))
 					used = 0
 					pending = nil
 					pts = append(pts, StoragePoint{Time: empty, UsedMB: 0}, StoragePoint{Time: a.End, UsedMB: 0})
@@ -545,7 +617,8 @@ func (v *validator) simulateStorage(acts []Activity) []StorageProfile {
 			}
 		}
 		pts = append(pts, StoragePoint{Time: v.in.Plan.End, UsedMB: used})
-		if used > 0 && len(pending) > 0 {
+		pending = slices.DeleteFunc(pending, func(s string) bool { return s == "" })
+		if used > 0 && (len(pending) > 0 || v.in.InitialStorageMB[id] > 0) {
 			v.add(SeverityWarning, "data_not_downlinked", pending,
 				"%.1f GB imaged by %s is still on board at plan end; customers will not receive it", used/1000, sat.Name)
 		}

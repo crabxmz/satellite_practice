@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/crabxmz/stallite_practice/backend/internal/domain"
@@ -68,7 +67,10 @@ func (p *Planner) Execution(ctx context.Context, planID string) (ExecutionView, 
 	}
 	validation := domain.Validate(in)
 	now := p.now().UTC()
-	rep := domain.Reconcile(plan, chain, validation, in.Targets, in.Stations, in.Satellites, now)
+	rep := domain.ReconcileFull(domain.ReconcileInput{
+		Plan: plan, Statuses: chain, Validation: validation, Targets: in.Targets, Stations: in.Stations,
+		Satellites: in.Satellites, Faults: in.Faults, Now: now,
+	})
 
 	v := ExecutionView{Plan: plan, Report: rep, Validation: validation, AsOf: now}
 	inPlan := map[string]bool{}
@@ -106,6 +108,16 @@ func (p *Planner) Execution(ctx context.Context, planID string) (ExecutionView, 
 	}
 	slices.SortStableFunc(v.Batches, func(a, b domain.BatchStatus) int { return a.End.Compare(b.End) })
 	slices.SortStableFunc(v.Commands, func(a, b domain.CommandStatus) int { return a.Time.Compare(b.Time) })
+	// Ground events (faults) appear in every registration's report: keep one copy.
+	seenEv := map[string]bool{}
+	v.Events = slices.DeleteFunc(v.Events, func(e domain.ExecEvent) bool {
+		k := e.Time.String() + "|" + e.Kind + "|" + e.Message
+		if seenEv[k] {
+			return true
+		}
+		seenEv[k] = true
+		return false
+	})
 	slices.SortStableFunc(v.Events, func(a, b domain.ExecEvent) int { return b.Time.Compare(a.Time) })
 	return v, nil
 }
@@ -150,42 +162,6 @@ func (p *Planner) rollForward(ctx context.Context, src domain.Plan, now time.Tim
 		}
 	}
 	return acts, locked, dropped, nil
-}
-
-// --- ground station outages ----------------------------------------------------
-
-// Outages lists ground station outages.
-func (p *Planner) Outages(ctx context.Context) ([]domain.Outage, error) { return p.outages.List(ctx) }
-
-// AddOutage declares a station unavailable. Outages cannot start in the past:
-// the past is what telemetry says happened, not something to re-plan.
-func (p *Planner) AddOutage(ctx context.Context, actor, stationID string, from, to time.Time, reason string) (domain.Outage, error) {
-	if err := requireActor(actor); err != nil {
-		return domain.Outage{}, err
-	}
-	if _, err := p.stations.Get(ctx, stationID); err != nil {
-		return domain.Outage{}, err
-	}
-	now := p.now().UTC()
-	from, to = from.UTC().Truncate(time.Second), to.UTC().Truncate(time.Second)
-	if from.Before(now.Add(-time.Minute)) {
-		return domain.Outage{}, invalid("an outage cannot start in the past")
-	}
-	if !to.After(from) || to.Sub(from) > 72*time.Hour {
-		return domain.Outage{}, invalid("outage must last between 0 and 72h")
-	}
-	if strings.TrimSpace(reason) == "" {
-		reason = "unspecified"
-	}
-	return p.outages.Add(ctx, domain.Outage{StationID: stationID, From: from, To: to, Reason: reason, CreatedBy: actor})
-}
-
-// RemoveOutage deletes an outage.
-func (p *Planner) RemoveOutage(ctx context.Context, actor, id string) error {
-	if err := requireActor(actor); err != nil {
-		return err
-	}
-	return p.outages.Remove(ctx, id)
 }
 
 // --- orbit updates -------------------------------------------------------------

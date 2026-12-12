@@ -44,6 +44,10 @@ export function planActions(plan: PlanView | undefined, operator: string, now: D
   let register: ActionState = plan.status === "approved" ? { enabled: true } : off("Only approved plans can be registered");
   if (plan.status === "approved" && plan.registerBy && now.getTime() > Date.parse(plan.registerBy))
     register = off("Registration window closed: the first uplink pass is too close. Create a revision to re-plan.");
+  if (plan.status === "approved" && plan.pendingRegistration)
+    register = off(
+      `Registration queued (attempt ${plan.pendingRegistration.attempts}): the control system is unreachable. It is retried automatically; no need to click again.`,
+    );
   const revise =
     plan.status === "approved" || plan.status === "registered"
       ? { enabled: true }

@@ -2,8 +2,12 @@ package usecase
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"slices"
 	"sort"
+	"sync"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -52,6 +56,15 @@ func (s *Service) PredictPasses(ctx context.Context, req PassRequest) ([]domain.
 		return nil, err
 	}
 
+	// Contact windows are pure geometry: the same elements, stations and
+	// window always give the same answer. Every plan read, validation and
+	// execution poll needs them, so they are computed once per input
+	// version instead of on every request.
+	key := passKey(req, sats, stations)
+	if cached, ok := s.passes.get(key); ok {
+		return cached, nil
+	}
+
 	// Prepare each orbit once and share it across that satellite's jobs.
 	orbits := make([]Orbit, len(sats))
 	for i, sat := range sats {
@@ -91,7 +104,8 @@ func (s *Service) PredictPasses(ctx context.Context, req PassRequest) ([]domain.
 		}
 		return all[a].StationID < all[b].StationID
 	})
-	return all, nil
+	s.passes.put(key, all)
+	return slices.Clone(all), nil
 }
 
 func (s *Service) selectSatellites(ctx context.Context, id int) ([]domain.Satellite, error) {
@@ -251,4 +265,52 @@ func finishPass(p *domain.Pass, orbit Orbit, st domain.GroundStation) error {
 	}
 	p.MaxElevationDeg = e
 	return nil
+}
+
+// passCache memoises contact predictions by their inputs. The key includes
+// the full element sets, so a new orbit determination naturally misses.
+type passCache struct {
+	mu    sync.Mutex
+	items map[string][]domain.Pass
+	order []string
+}
+
+const passCacheSize = 64
+
+func (c *passCache) get(key string) ([]domain.Pass, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	v, ok := c.items[key]
+	if !ok {
+		return nil, false
+	}
+	return slices.Clone(v), true
+}
+
+func (c *passCache) put(key string, v []domain.Pass) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.items == nil {
+		c.items = map[string][]domain.Pass{}
+	}
+	if _, ok := c.items[key]; !ok {
+		c.order = append(c.order, key)
+		if len(c.order) > passCacheSize {
+			delete(c.items, c.order[0])
+			c.order = c.order[1:]
+		}
+	}
+	c.items[key] = slices.Clone(v)
+}
+
+func passKey(req PassRequest, sats []domain.Satellite, stations []domain.GroundStation) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "%d|%d|%d|%s", req.Start.Unix(), int64(req.Duration), req.NoradID, req.StationID)
+	for _, s := range sats {
+		fmt.Fprintf(h, "|%d:%s:%s", s.NoradID, s.TLE.Line1, s.TLE.Line2)
+	}
+	for _, st := range stations {
+		fmt.Fprintf(h, "|%s:%.5f:%.5f:%.3f:%.1f", st.ID, st.Location.LatDeg, st.Location.LonDeg, st.Location.AltKm, st.MinElevationDeg)
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }

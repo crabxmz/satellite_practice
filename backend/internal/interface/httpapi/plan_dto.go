@@ -89,26 +89,27 @@ type auditDTO struct {
 }
 
 type planSummaryDTO struct {
-	ID             string     `json:"id"`
-	Name           string     `json:"name"`
-	ParentID       string     `json:"parentId,omitempty"`
-	Revision       int        `json:"revision"`
-	Status         string     `json:"status"`
-	Version        int        `json:"version"`
-	Start          time.Time  `json:"start"`
-	End            time.Time  `json:"end"`
-	ActivityCount  int        `json:"activityCount"`
-	CreatedBy      string     `json:"createdBy"`
-	CreatedAt      time.Time  `json:"createdAt"`
-	UpdatedBy      string     `json:"updatedBy"`
-	UpdatedAt      time.Time  `json:"updatedAt"`
-	Contributors   []string   `json:"contributors"`
-	ApprovedBy     string     `json:"approvedBy,omitempty"`
-	ApprovedAt     *time.Time `json:"approvedAt,omitempty"`
-	RegisteredBy   string     `json:"registeredBy,omitempty"`
-	RegisteredAt   *time.Time `json:"registeredAt,omitempty"`
-	RegistrationID string     `json:"registrationId,omitempty"`
-	Checksum       string     `json:"commandChecksum,omitempty"`
+	ID             string      `json:"id"`
+	Name           string      `json:"name"`
+	ParentID       string      `json:"parentId,omitempty"`
+	Revision       int         `json:"revision"`
+	Status         string      `json:"status"`
+	Version        int         `json:"version"`
+	Start          time.Time   `json:"start"`
+	End            time.Time   `json:"end"`
+	ActivityCount  int         `json:"activityCount"`
+	CreatedBy      string      `json:"createdBy"`
+	CreatedAt      time.Time   `json:"createdAt"`
+	UpdatedBy      string      `json:"updatedBy"`
+	UpdatedAt      time.Time   `json:"updatedAt"`
+	Contributors   []string    `json:"contributors"`
+	ApprovedBy     string      `json:"approvedBy,omitempty"`
+	ApprovedAt     *time.Time  `json:"approvedAt,omitempty"`
+	RegisteredBy   string      `json:"registeredBy,omitempty"`
+	RegisteredAt   *time.Time  `json:"registeredAt,omitempty"`
+	RegistrationID string      `json:"registrationId,omitempty"`
+	Checksum       string      `json:"commandChecksum,omitempty"`
+	Pending        *pendingDTO `json:"pendingRegistration,omitempty"`
 	// RegisterBy is the deadline for registration (shortly before the first
 	// uplink pass). Absent when the plan has no uplink.
 	RegisterBy *time.Time `json:"registerBy,omitempty"`
@@ -235,7 +236,7 @@ func toPlanSummary(p domain.Plan) planSummaryDTO {
 		CreatedBy: p.CreatedBy, CreatedAt: p.CreatedAt, UpdatedBy: p.UpdatedBy, UpdatedAt: p.UpdatedAt, Contributors: contributors,
 		ApprovedBy: p.ApprovedBy, ApprovedAt: timePtr(p.ApprovedAt),
 		RegisteredBy: p.RegisteredBy, RegisteredAt: timePtr(p.RegisteredAt), RegistrationID: p.RegistrationID,
-		Checksum: p.CommandChecksum, RegisterBy: timePtr(p.RegisterBy()),
+		Checksum: p.CommandChecksum, RegisterBy: timePtr(p.RegisterBy()), Pending: toPending(p.Pending),
 	}
 }
 
@@ -317,6 +318,8 @@ type attentionDTO struct {
 	Message     string   `json:"message"`
 	ActivityIDs []string `json:"activityIds"`
 	Action      string   `json:"action,omitempty"`
+	FaultID     string   `json:"faultId,omitempty"`
+	Runbook     []string `json:"runbook,omitempty"`
 }
 
 type executionDTO struct {
@@ -360,7 +363,11 @@ func toExecution(v usecase.ExecutionView) executionDTO {
 		out.Summary[string(s)] = n
 	}
 	for i, a := range v.Report.Attention {
-		out.Attention[i] = attentionDTO{Severity: string(a.Severity), Code: a.Code, Message: a.Message, ActivityIDs: a.ActivityIDs, Action: a.Action}
+		ids := a.ActivityIDs
+		if ids == nil {
+			ids = []string{}
+		}
+		out.Attention[i] = attentionDTO{Severity: string(a.Severity), Code: a.Code, Message: a.Message, ActivityIDs: ids, Action: a.Action, FaultID: a.FaultID, Runbook: a.Runbook}
 	}
 	for i, b := range v.Batches {
 		out.Batches[i] = batchDTO{UplinkID: b.UplinkID, SatelliteID: b.SatelliteID, StationID: b.StationID, Start: b.Start, End: b.End, Commands: b.Commands, State: string(b.State), Detail: b.Detail}
@@ -373,4 +380,107 @@ func toExecution(v usecase.ExecutionView) executionDTO {
 		out.Events[i] = eventDTO{Time: e.Time, RegistrationID: e.RegistrationID, SatelliteID: e.SatelliteID, ActivityID: e.ActivityID, Kind: e.Kind, Severity: string(e.Severity), Message: e.Message}
 	}
 	return out
+}
+
+// --- faults ----------------------------------------------------------------------
+
+type pendingDTO struct {
+	RequestedBy string     `json:"requestedBy"`
+	RequestedAt time.Time  `json:"requestedAt"`
+	Attempts    int        `json:"attempts"`
+	LastError   string     `json:"lastError,omitempty"`
+	LastAttempt *time.Time `json:"lastAttempt,omitempty"`
+}
+
+func toPending(p *domain.PendingRegistration) *pendingDTO {
+	if p == nil {
+		return nil
+	}
+	return &pendingDTO{RequestedBy: p.RequestedBy, RequestedAt: p.RequestedAt, Attempts: p.Attempts, LastError: p.LastError, LastAttempt: timePtr(p.LastAttempt)}
+}
+
+type faultSpecDTO struct {
+	Kind             string   `json:"kind"`
+	Title            string   `json:"title"`
+	Category         string   `json:"category"`
+	Scope            string   `json:"scope"`
+	Severity         string   `json:"severity"`
+	Detection        string   `json:"detection"`
+	Effect           string   `json:"effect"`
+	Runbook          []string `json:"runbook"`
+	MagnitudeLabel   string   `json:"magnitudeLabel,omitempty"`
+	MagnitudeUnit    string   `json:"magnitudeUnit,omitempty"`
+	MagnitudeDefault float64  `json:"magnitudeDefault,omitempty"`
+	MagnitudeMin     float64  `json:"magnitudeMin,omitempty"`
+	MagnitudeMax     float64  `json:"magnitudeMax,omitempty"`
+	Instant          bool     `json:"instant,omitempty"`
+}
+
+func toFaultSpec(s domain.FaultSpec) faultSpecDTO {
+	return faultSpecDTO{Kind: string(s.Kind), Title: s.Title, Category: s.Category, Scope: string(s.Scope), Severity: string(s.Severity),
+		Detection: s.Detection, Effect: s.Effect, Runbook: s.Runbook, MagnitudeLabel: s.MagnitudeLabel, MagnitudeUnit: s.MagnitudeUnit,
+		MagnitudeDefault: s.MagnitudeDefault, MagnitudeMin: s.MagnitudeMin, MagnitudeMax: s.MagnitudeMax, Instant: s.Instant}
+}
+
+type faultDTO struct {
+	ID          string     `json:"id"`
+	Kind        string     `json:"kind"`
+	SatelliteID int        `json:"satelliteId,omitempty"`
+	StationID   string     `json:"stationId,omitempty"`
+	From        time.Time  `json:"from"`
+	To          *time.Time `json:"to,omitempty"`
+	End         *time.Time `json:"end,omitempty"`
+	Magnitude   float64    `json:"magnitude,omitempty"`
+	Reason      string     `json:"reason,omitempty"`
+	CreatedBy   string     `json:"createdBy,omitempty"`
+	ResolvedAt  *time.Time `json:"resolvedAt,omitempty"`
+	ResolvedBy  string     `json:"resolvedBy,omitempty"`
+	Status      string     `json:"status"` // scheduled, active, resolved, ended
+}
+
+func toFault(f domain.Fault, now time.Time) faultDTO {
+	status := "active"
+	switch end := f.End(); {
+	case !f.ResolvedAt.IsZero() && !f.ResolvedAt.After(now):
+		status = "resolved"
+	case !end.IsZero() && !end.After(now):
+		status = "ended"
+	case f.From.After(now):
+		status = "scheduled"
+	}
+	return faultDTO{ID: f.ID, Kind: string(f.Kind), SatelliteID: f.SatelliteID, StationID: f.StationID, From: f.From, To: timePtr(f.To), End: timePtr(f.End()),
+		Magnitude: f.Magnitude, Reason: f.Reason, CreatedBy: f.CreatedBy, ResolvedAt: timePtr(f.ResolvedAt), ResolvedBy: f.ResolvedBy, Status: status}
+}
+
+type spacecraftDTO struct {
+	SatelliteID    int       `json:"satelliteId"`
+	Mode           string    `json:"mode"`
+	StorageMB      float64   `json:"storageMB"`
+	CapacityMB     float64   `json:"capacityMB"`
+	ClockOffsetSec float64   `json:"clockOffsetSec"`
+	PayloadOK      bool      `json:"payloadOk"`
+	AsOf           time.Time `json:"asOf"`
+	Stale          bool      `json:"stale"`
+}
+
+type alertDTO struct {
+	ID          int        `json:"id"`
+	Time        time.Time  `json:"time"`
+	PlanID      string     `json:"planId"`
+	Severity    string     `json:"severity"`
+	Code        string     `json:"code"`
+	Message     string     `json:"message"`
+	FaultID     string     `json:"faultId,omitempty"`
+	ActivityIDs []string   `json:"activityIds"`
+	AckedBy     string     `json:"ackedBy,omitempty"`
+	AckedAt     *time.Time `json:"ackedAt,omitempty"`
+}
+
+func toAlert(a usecase.Alert) alertDTO {
+	ids := a.ActivityIDs
+	if ids == nil {
+		ids = []string{}
+	}
+	return alertDTO{ID: a.ID, Time: a.Time, PlanID: a.PlanID, Severity: string(a.Severity), Code: a.Code, Message: a.Message, FaultID: a.FaultID,
+		ActivityIDs: ids, AckedBy: a.AckedBy, AckedAt: timePtr(a.AckedAt)}
 }
