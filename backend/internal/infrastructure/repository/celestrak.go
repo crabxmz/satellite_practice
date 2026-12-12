@@ -37,9 +37,28 @@ type CelesTrak struct {
 	mu    sync.RWMutex
 	cache *Static
 	at    time.Time
+	// overrides hold injected orbit updates (training). An override is
+	// dropped as soon as CelesTrak publishes newer elements for that object.
+	overrides map[int]domain.Satellite
+	// usingFallback is true while the demo constellation is served because
+	// CelesTrak has never been reachable.
+	usingFallback bool
+	// Failure backoff: after a failed fetch, do not try again until
+	// retryAt. Without it every lookup would wait on a dead upstream, and
+	// CelesTrak would be hammered while it is down.
+	failures int
+	retryAt  time.Time
 }
 
-var _ usecase.SatelliteRepository = (*CelesTrak)(nil)
+const (
+	minRetry = time.Minute
+	maxRetry = time.Hour
+)
+
+var (
+	_ usecase.SatelliteRepository = (*CelesTrak)(nil)
+	_ usecase.ElementsWriter      = (*CelesTrak)(nil)
+)
 
 // NewCelesTrak creates a caching CelesTrak repository. CelesTrak asks
 // clients not to poll more than every couple of hours for the same data,
@@ -62,7 +81,11 @@ func (c *CelesTrak) List(ctx context.Context) ([]domain.Satellite, error) {
 	if err != nil {
 		return nil, err
 	}
-	return repo.List(ctx)
+	sats, err := repo.List(ctx)
+	for i := range sats {
+		sats[i] = c.withOverride(sats[i])
+	}
+	return sats, err
 }
 
 func (c *CelesTrak) Get(ctx context.Context, id int) (domain.Satellite, error) {
@@ -70,15 +93,58 @@ func (c *CelesTrak) Get(ctx context.Context, id int) (domain.Satellite, error) {
 	if err != nil {
 		return domain.Satellite{}, err
 	}
-	return repo.Get(ctx, id)
+	sat, err := repo.Get(ctx, id)
+	return c.withOverride(sat), err
+}
+
+// UpdateElements installs injected elements on top of the CelesTrak data.
+func (c *CelesTrak) UpdateElements(ctx context.Context, sat domain.Satellite) error {
+	if _, err := c.Get(ctx, sat.NoradID); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.overrides == nil {
+		c.overrides = map[int]domain.Satellite{}
+	}
+	c.overrides[sat.NoradID] = sat
+	return nil
+}
+
+func (c *CelesTrak) withOverride(sat domain.Satellite) domain.Satellite {
+	c.mu.RLock()
+	o, ok := c.overrides[sat.NoradID]
+	c.mu.RUnlock()
+	if !ok || sat.Epoch.After(o.Epoch) {
+		return sat // newer published elements win
+	}
+	return o
+}
+
+// Source describes where satellite data currently comes from, for the UI.
+func (c *CelesTrak) Source() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.usingFallback {
+		return "demo (CelesTrak unreachable)"
+	}
+	return "CelesTrak"
 }
 
 func (c *CelesTrak) current(ctx context.Context) (usecase.SatelliteRepository, error) {
 	c.mu.RLock()
-	cache, at := c.cache, c.at
+	cache, at, retryAt := c.cache, c.at, c.retryAt
 	c.mu.RUnlock()
 	if cache != nil && time.Since(at) < c.ttl {
 		return cache, nil
+	}
+	if time.Now().Before(retryAt) { // recently failed: serve what we have without waiting
+		switch {
+		case cache != nil:
+			return cache, nil
+		case c.fallback != nil:
+			return c.fallback, nil
+		}
 	}
 
 	// Detach from the caller's context: the shared fetch must not be
@@ -96,16 +162,27 @@ func (c *CelesTrak) current(ctx context.Context) (usecase.SatelliteRepository, e
 		if res.Err == nil {
 			fresh := res.Val.(*Static)
 			c.mu.Lock()
-			c.cache, c.at = fresh, time.Now()
+			c.cache, c.at, c.usingFallback = fresh, time.Now(), false
+			c.failures, c.retryAt = 0, time.Time{}
 			c.mu.Unlock()
 			return fresh, nil
 		}
+		c.mu.Lock()
+		if time.Now().After(c.retryAt) { // count each failed attempt once, not once per waiter
+			c.failures++
+			c.retryAt = time.Now().Add(min(maxRetry, minRetry<<min(c.failures-1, 6)))
+		}
+		next := c.retryAt
+		c.mu.Unlock()
 		if cache != nil {
-			c.log.Warn("celestrak refresh failed; serving stale data", "err", res.Err, "age", time.Since(at).Round(time.Second))
+			c.log.Warn("celestrak refresh failed; serving stale data", "retry_at", next.Format(time.RFC3339), "err", res.Err, "age", time.Since(at).Round(time.Second))
 			return cache, nil
 		}
 		if c.fallback != nil {
-			c.log.Warn("celestrak unavailable; using fallback data", "err", res.Err)
+			c.mu.Lock()
+			c.usingFallback = true
+			c.mu.Unlock()
+			c.log.Warn("celestrak unavailable; using fallback data", "err", res.Err, "retry_at", next.Format(time.RFC3339))
 			return c.fallback, nil
 		}
 		return nil, res.Err

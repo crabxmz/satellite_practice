@@ -130,7 +130,7 @@ export const api = {
   removeOutage: (operator: string, id: string) => request<{ status: string }>("DELETE", `/outages/${id}`, { operator }),
   orbitUpdate: (operator: string, satelliteId: number, alongTrackShiftSec: number) =>
     request<{ noradId: number }>("POST", `/satellites/${satelliteId}/orbit-update`, { operator, body: { alongTrackShiftSec } }),
-  clock: (signal?: AbortSignal) => getJSON<{ now: string; speed: number }>("/clock", undefined, signal),
+  clock: (signal?: AbortSignal) => getJSON<{ now: string; speed: number; dataSource?: string }>("/clock", undefined, signal),
   approve: (operator: string, planId: string, version: number) =>
     request<PlanView>("POST", `/plans/${planId}/approve`, { operator, body: { version } }),
   register: (operator: string, planId: string, version: number) =>

@@ -141,3 +141,41 @@ func TestNewDemoAtMovesEpoch(t *testing.T) {
 		}
 	}
 }
+
+func TestCelesTrakOrbitUpdateOverride(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, issTLE) }))
+	defer srv.Close()
+	c := NewCelesTrak(srv.URL, time.Hour, nil, quiet)
+	sat, _ := c.Get(context.Background(), 25544)
+	moved, _ := domain.ShiftAlongTrack(sat, 60)
+	if err := c.UpdateElements(context.Background(), moved); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := c.Get(context.Background(), 25544)
+	if got.TLE.Line2 != moved.TLE.Line2 || c.Source() != "CelesTrak" {
+		t.Errorf("override not applied: %s (%s)", got.TLE.Line2, c.Source())
+	}
+}
+
+// Regression: with CelesTrak down, lookups must not each wait on a new
+// upstream attempt (startup took 40 s+ and every request was slow).
+func TestCelesTrakBacksOffAfterFailure(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Error(w, "down", http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	c := NewCelesTrak(srv.URL, time.Hour, NewDemo(), quiet)
+	for i := 0; i < 50; i++ {
+		if _, err := c.List(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := hits.Load(); n != 1 {
+		t.Errorf("upstream hit %d times, want 1 during backoff", n)
+	}
+	if c.Source() != "demo (CelesTrak unreachable)" {
+		t.Errorf("source = %q", c.Source())
+	}
+}

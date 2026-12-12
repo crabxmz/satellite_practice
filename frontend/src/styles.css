@@ -436,3 +436,4 @@ button.link:hover { text-decoration: underline; }
 .map .offscreen .arrow { display: inline-block; color: var(--accent); }
 .review-callout { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 12.5px; padding: 8px 12px; border-radius: 6px; border: 1px solid #1b7bb0; background: #08263a; color: #cfe8f7; }
 .gate-hint.closed { color: var(--bad); }
+.map-error { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; color: var(--muted); }

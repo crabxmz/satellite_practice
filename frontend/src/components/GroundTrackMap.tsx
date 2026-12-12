@@ -56,20 +56,28 @@ interface ViewState {
 export const fitZoom = (width: number) => Math.log2(Math.max(width, 256) / 512);
 
 const mercY = (lat: number) => Math.log(Math.tan(Math.PI / 4 + (lat * Math.PI) / 360));
-const mercLat = (y: number) => (Math.atan(Math.sinh(y)) * 360) / Math.PI;
+// Inverse of mercY: radians → degrees is 180/π (a 360/π here once doubled the
+// latitude on every pan or zoom until the map jumped past the pole).
+const mercLat = (y: number) => (Math.atan(Math.sinh(y)) * 180) / Math.PI;
 
 /**
  * Keeps the camera inside the single world: no zooming out past full width,
  * no panning past the antimeridian or beyond the Mercator poles.
  */
 export function clampView(v: ViewState, width: number, height: number): ViewState {
-  const zoom = Math.min(6, Math.max(fitZoom(width), v.zoom));
+  // deck.gl can propose a camera slightly past the poles (or NaN) while
+  // zooming around the cursor. Sanitise first: Mercator maths on a latitude
+  // beyond ±90° yields NaN, and an invalid latitude crashes the renderer.
+  const finite = (x: number, d: number) => (Number.isFinite(x) ? x : d);
+  const lat0 = Math.max(-MAX_LAT, Math.min(MAX_LAT, finite(v.latitude, 0)));
+  const lon0 = ((((finite(v.longitude, 0) + 180) % 360) + 360) % 360) - 180;
+  const zoom = Math.min(6, Math.max(fitZoom(width), finite(v.zoom, fitZoom(width))));
   const worldPx = 512 * 2 ** zoom;
   const halfLon = (width / 2 / worldPx) * 360;
-  const longitude = halfLon >= 180 ? 0 : Math.min(180 - halfLon, Math.max(-180 + halfLon, v.longitude));
+  const longitude = halfLon >= 180 ? 0 : Math.min(180 - halfLon, Math.max(-180 + halfLon, lon0));
   const halfY = (height / 2 / worldPx) * 2 * Math.PI; // in Mercator radians
   const limit = mercY(MAX_LAT) - halfY;
-  const latitude = limit <= 0 ? 0 : mercLat(Math.min(limit, Math.max(-limit, mercY(v.latitude))));
+  const latitude = limit <= 0 ? 0 : mercLat(Math.min(limit, Math.max(-limit, mercY(lat0))));
   return { longitude, latitude, zoom };
 }
 
@@ -229,7 +237,8 @@ export function GroundTrackMap({ satellites, tracks, stations, selectedId, onSel
     const m = 8;
     if (x >= m && x <= size.width - m && y >= m && y <= size.height - m) return undefined;
     const angle = (Math.atan2(y - size.height / 2, x - size.width / 2) * 180) / Math.PI;
-    return { x: Math.min(size.width - 70, Math.max(70, x)), y: Math.min(size.height - 18, Math.max(18, y)), angle };
+    // Keep clear of the legend along the bottom edge.
+    return { x: Math.min(size.width - 90, Math.max(90, x)), y: Math.min(size.height - 56, Math.max(18, y)), angle };
   }, [selected, viewState, size]);
 
   const getTooltip = (info: PickingInfo) => {

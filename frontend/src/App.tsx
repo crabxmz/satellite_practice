@@ -15,6 +15,7 @@ import { PlanWorkspace } from "./planning/PlanWorkspace";
 import { useOperator } from "./hooks/useOperator";
 import { clockSpeed, simNowMs, syncClock } from "./lib/clock";
 import { OperationsView } from "./operations/OperationsView";
+import { MapErrorBoundary } from "./components/MapErrorBoundary";
 
 const POSITION_POLL_MS = 5_000;
 const PLAN_POLL_MS = 60_000;
@@ -30,10 +31,16 @@ export default function App() {
   const [operator, setOperator] = useOperator();
   const [focusPlanId, setFocusPlanId] = useState<string>();
   const [speed, setSpeed] = useState(1);
+  const [dataSource, setDataSource] = useState<string>();
 
   // Keep every view on the server's (possibly accelerated) clock.
   useEffect(() => {
-    const sync = () => syncClock(() => api.clock()).then(() => setSpeed(clockSpeed()));
+    const sync = () =>
+      syncClock(async () => {
+        const c = await api.clock();
+        setDataSource(c.dataSource);
+        return c;
+      }).then(() => setSpeed(clockSpeed()));
     void sync();
     const id = setInterval(sync, 60_000);
     return () => clearInterval(id);
@@ -112,7 +119,7 @@ export default function App() {
           <span className="logo" aria-hidden>◎</span>
           <div>
             <h1>Mission Planning Console</h1>
-            <p>SAR constellation · demo data</p>
+            <p className={dataSource?.startsWith("demo (") ? "warn" : undefined}>SAR constellation · {dataSource ?? "…"} orbit data</p>
           </div>
           <nav className="nav-tabs" aria-label="Views">
             <button type="button" aria-current={tab === "monitor" ? "page" : undefined} onClick={() => setTab("monitor")}>
@@ -205,17 +212,19 @@ export default function App() {
       </aside>
 
       <main className="main">
-        <GroundTrackMap
-          satellites={mapSats}
-          tracks={segments}
-          stations={stations.data ?? []}
-          selectedId={selectedId}
-          onSelect={setSelectedId}
-          now={now}
-          trackSpan={trackSpan}
-          tleWarnHours={limits.data?.tleWarnHours}
-          tleStaleHours={limits.data?.tleStaleHours}
-        />
+        <MapErrorBoundary>
+          <GroundTrackMap
+            satellites={mapSats}
+            tracks={segments}
+            stations={stations.data ?? []}
+            selectedId={selectedId}
+            onSelect={setSelectedId}
+            now={now}
+            trackSpan={trackSpan}
+            tleWarnHours={limits.data?.tleWarnHours}
+            tleStaleHours={limits.data?.tleStaleHours}
+          />
+        </MapErrorBoundary>
 
         <section className="panel timeline-panel">
           <div className="panel-head">

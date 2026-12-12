@@ -22,6 +22,7 @@ export default defineConfig({
     reuseExistingServer: false,
     env: {
       ADDR: ":8090",
+      TLE_SOURCE: "demo", // deterministic and offline; CelesTrak is the default otherwise
       STATIC_DIR: "../frontend/dist",
       SIM_SPEED: "1",
       SIM_UPLINK_FAIL_RATE: "0",

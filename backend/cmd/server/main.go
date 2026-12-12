@@ -3,7 +3,7 @@
 // Configuration (environment variables):
 //
 //	ADDR           listen address                       (default :8080)
-//	TLE_SOURCE     "demo" or "celestrak"                (default demo)
+//	TLE_SOURCE     "celestrak" or "demo"                (default celestrak; falls back to demo if unreachable)
 //	CELESTRAK_URL  CelesTrak query URL                  (default STRIX name query)
 //	CORS_ORIGIN    allowed browser origin for dev       (default http://localhost:5173)
 //	STATIC_DIR     serve a built frontend from here     (default: disabled)
@@ -16,6 +16,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -50,10 +51,17 @@ func run(log *slog.Logger) error {
 	if clock.Speed() != 1 {
 		log.Info("simulation clock accelerated", "speed", clock.Speed())
 	}
-	var sats usecase.SatelliteRepository = repository.NewDemoAt(time.Now())
-	if env("TLE_SOURCE", "demo") == "celestrak" {
-		sats = repository.NewCelesTrak(os.Getenv("CELESTRAK_URL"), 6*time.Hour, repository.NewDemoAt(time.Now()), log)
-		log.Info("using CelesTrak TLE source")
+	var sats usecase.SatelliteRepository
+	source := func() string { return "demo" }
+	switch src := env("TLE_SOURCE", "celestrak"); src {
+	case "celestrak":
+		ct := repository.NewCelesTrak(os.Getenv("CELESTRAK_URL"), 6*time.Hour, repository.NewDemoAt(time.Now()), log)
+		sats, source = ct, ct.Source
+		log.Info("using CelesTrak TLE source (demo constellation if unreachable)")
+	case "demo":
+		sats = repository.NewDemoAt(time.Now())
+	default:
+		return fmt.Errorf("TLE_SOURCE must be celestrak or demo, got %q", src)
 	}
 	svc := usecase.NewService(sats, repository.NewDemoStations(), propagator.SGP4{}, usecase.WithClock(clock.Now))
 	outages := repository.NewOutages()
@@ -76,6 +84,7 @@ func run(log *slog.Logger) error {
 			AllowedOrigin: env("CORS_ORIGIN", "http://localhost:5173"),
 			Now:           clock.Now,
 			ClockSpeed:    clock.Speed(),
+			DataSource:    source,
 			StaticDir:     os.Getenv("STATIC_DIR"),
 		}),
 		ReadHeaderTimeout: 5 * time.Second,

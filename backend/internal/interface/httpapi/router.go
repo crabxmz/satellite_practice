@@ -23,6 +23,8 @@ type Config struct {
 	Now            func() time.Time
 	// ClockSpeed is the simulation acceleration factor reported to clients.
 	ClockSpeed float64
+	// DataSource names the orbit data source shown in the UI.
+	DataSource func() string
 }
 
 // NewRouter builds the HTTP handler with all routes and middleware. The
@@ -37,7 +39,10 @@ func NewRouter(svc Tracker, planner PlanningService, log *slog.Logger, cfg Confi
 	if cfg.ClockSpeed == 0 {
 		cfg.ClockSpeed = 1
 	}
-	h := &handlers{svc: svc, log: log, now: cfg.Now, speed: cfg.ClockSpeed}
+	if cfg.DataSource == nil {
+		cfg.DataSource = func() string { return "demo" }
+	}
+	h := &handlers{svc: svc, log: log, now: cfg.Now, speed: cfg.ClockSpeed, source: cfg.DataSource}
 
 	api := http.NewServeMux()
 	api.HandleFunc("GET /api/v1/healthz", h.health)

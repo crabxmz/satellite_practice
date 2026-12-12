@@ -21,11 +21,12 @@ constellation, covering the whole loop:
 |---|---|
 | ![operations](docs/operations-attention.png) | ![recovery](docs/planning-recovery.png) |
 
-> All data is synthetic: four `SAR-DEMO` satellites, an illustrative ground
-> network and fictional customer orders. Spacecraft limits are plausible round
-> numbers for a ~100 kg-class SAR smallsat, not real specs.
-> `TLE_SOURCE=celestrak` loads real, publicly catalogued StriX TLEs for the
-> Monitor view.
+> By default the backend loads the real, publicly catalogued **StriX TLEs from
+> CelesTrak** (cached 6 h). If CelesTrak is unreachable it falls back to a
+> synthetic four-satellite `SAR-DEMO` constellation, and the header says so.
+> `TLE_SOURCE=demo` forces the synthetic data, which is what the tests use.
+> Ground stations, customer orders and spacecraft limits are illustrative, not
+> any operator's real network or specs.
 
 ## How the project maps to the role
 
@@ -223,6 +224,7 @@ Requirements: Go 1.24+ and Node 22+.
 ```bash
 make demo               # API on :8080 with a ×30 clock and occasional failures
 make dev-api            # same at real time
+make dev-api-demo       # synthetic constellation, offline
 cd frontend && npm install && npm run dev    # UI on http://localhost:5173
 ```
 
@@ -247,7 +249,7 @@ make e2e                # Playwright: complete plan → four-eyes approve → re
 |---|---|---|
 | `SIM_SPEED` | `1` | Simulation clock acceleration |
 | `SIM_UPLINK_FAIL_RATE` / `SIM_PAYLOAD_FAIL_RATE` | `0.05` / `0.03` | Random failure rates (deterministic per item) |
-| `TLE_SOURCE` | `demo` | `demo` or `celestrak` |
+| `TLE_SOURCE` | `celestrak` | `celestrak` (demo fallback if unreachable) or `demo` |
 | `SEED_PLAN` | `true` | Seed the registered and draft plans |
 | `ADDR`, `CORS_ORIGIN`, `STATIC_DIR`, `CELESTRAK_URL` | | Server settings |
 
