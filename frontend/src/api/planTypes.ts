@@ -28,6 +28,8 @@ export interface Limits {
   commandLeadTimeSec: number;
   tleWarnHours: number;
   tleStaleHours: number;
+  commandTableSlots?: number;
+  prepassCheckSec?: number;
 }
 
 export interface Opportunity {
@@ -256,6 +258,9 @@ export interface SpacecraftState {
   capacityMB: number;
   clockOffsetSec: number;
   payloadOk: boolean;
+  /** Time-tagged commands waiting in the on-board table, of commandSlots. */
+  commandsOnBoard?: number;
+  commandSlots?: number;
   asOf: string;
   stale: boolean;
 }

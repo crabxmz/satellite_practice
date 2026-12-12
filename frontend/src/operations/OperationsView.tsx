@@ -373,13 +373,15 @@ function BatchTable({ exec, nameOf, stations, onFocus }: { exec: Execution; name
   );
 }
 
-/** Latest telemetry per satellite: mode, recorder fill, clock, payload. */
+/** Latest telemetry per satellite: mode, recorder fill, command table, clock, payload. */
 function SpacecraftStrip({ states, nameOf }: { states: SpacecraftState[]; nameOf: (id?: number) => string }) {
   return (
     <div className="craft-strip" aria-label="Spacecraft telemetry">
       {states.map((s) => {
         const pct = s.capacityMB ? Math.round((100 * s.storageMB) / s.capacityMB) : 0;
         const bad = s.mode === "SAFE" || !s.payloadOk;
+        const slots = s.commandSlots ?? 0;
+        const cmdPct = slots ? Math.round((100 * (s.commandsOnBoard ?? 0)) / slots) : 0;
         return (
           <div key={s.satelliteId} className={`craft${bad ? " bad" : ""}${s.stale ? " stale" : ""}`} title={s.stale ? `Stale: last telemetry ${utcTime(s.asOf)}Z` : `As of ${utcTime(s.asOf)}Z`}>
             <strong>{nameOf(s.satelliteId)}</strong>
@@ -387,6 +389,11 @@ function SpacecraftStrip({ states, nameOf }: { states: SpacecraftState[]; nameOf
             <span className={pct > 80 ? "warn" : undefined}>
               REC {(s.storageMB / 1000).toFixed(1)}/{(s.capacityMB / 1000).toFixed(0)} GB
             </span>
+            {slots > 0 && (
+              <span className={cmdPct > 80 ? "warn" : undefined} title="On-board time-tagged command table">
+                CMD {s.commandsOnBoard ?? 0}/{slots}
+              </span>
+            )}
             {Math.abs(s.clockOffsetSec) > 0 && <span className="warn">CLK {s.clockOffsetSec > 0 ? "+" : ""}{s.clockOffsetSec}s</span>}
             {!s.payloadOk && <span className="bad-text">PAYLOAD</span>}
             {s.stale && <span className="warn">STALE</span>}

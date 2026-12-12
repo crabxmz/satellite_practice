@@ -456,7 +456,8 @@ func (h *planHandlers) spacecraft(w http.ResponseWriter, r *http.Request) {
 	out := make([]spacecraftDTO, len(list))
 	for i, s := range list {
 		out[i] = spacecraftDTO{SatelliteID: s.SatelliteID, Mode: s.Mode, StorageMB: s.StorageMB, CapacityMB: s.CapacityMB,
-			ClockOffsetSec: s.ClockOffsetSec, PayloadOK: s.PayloadOK, AsOf: s.AsOf, Stale: s.Stale}
+			ClockOffsetSec: s.ClockOffsetSec, PayloadOK: s.PayloadOK, AsOf: s.AsOf, Stale: s.Stale,
+			CommandsOnBoard: s.CommandsOnBoard, CommandSlots: s.CommandSlots}
 	}
 	writeJSON(w, http.StatusOK, out)
 }

@@ -35,6 +35,8 @@ type limitsDTO struct {
 	CommandLeadTimeSec    float64            `json:"commandLeadTimeSec"`
 	TLEWarnHours          float64            `json:"tleWarnHours"`
 	TLEStaleHours         float64            `json:"tleStaleHours"`
+	CommandTableSlots     int                `json:"commandTableSlots"`
+	PrepassCheckSec       float64            `json:"prepassCheckSec"`
 }
 
 type opportunityDTO struct {
@@ -191,6 +193,7 @@ func toLimits(l domain.SpacecraftLimits) limitsDTO {
 		SlewMarginSec: l.SlewMargin.Seconds(), MinImagingSec: l.MinImaging.Seconds(), MaxImagingSec: l.MaxImaging.Seconds(),
 		CommandLeadTimeSec: l.CommandLeadTime.Seconds(),
 		TLEWarnHours:       l.TLEWarnAge.Hours(), TLEStaleHours: l.MaxTLEAge.Hours(),
+		CommandTableSlots: l.CommandTableSlots, PrepassCheckSec: l.PrepassCheck.Seconds(),
 	}
 }
 
@@ -453,14 +456,16 @@ func toFault(f domain.Fault, now time.Time) faultDTO {
 }
 
 type spacecraftDTO struct {
-	SatelliteID    int       `json:"satelliteId"`
-	Mode           string    `json:"mode"`
-	StorageMB      float64   `json:"storageMB"`
-	CapacityMB     float64   `json:"capacityMB"`
-	ClockOffsetSec float64   `json:"clockOffsetSec"`
-	PayloadOK      bool      `json:"payloadOk"`
-	AsOf           time.Time `json:"asOf"`
-	Stale          bool      `json:"stale"`
+	SatelliteID     int       `json:"satelliteId"`
+	Mode            string    `json:"mode"`
+	StorageMB       float64   `json:"storageMB"`
+	CapacityMB      float64   `json:"capacityMB"`
+	ClockOffsetSec  float64   `json:"clockOffsetSec"`
+	PayloadOK       bool      `json:"payloadOk"`
+	CommandsOnBoard int       `json:"commandsOnBoard"`
+	CommandSlots    int       `json:"commandSlots"`
+	AsOf            time.Time `json:"asOf"`
+	Stale           bool      `json:"stale"`
 }
 
 type alertDTO struct {

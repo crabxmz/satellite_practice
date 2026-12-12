@@ -334,15 +334,23 @@ func (p *Planner) validationInput(ctx context.Context, plan domain.Plan) (domain
 		return in, err
 	}
 	in.Outages = domain.OutagesOf(in.Faults)
-	// A draft that starts now inherits the recorder fill from telemetry.
-	if plan.Status == domain.PlanDraft && plan.Start.Before(in.Now.Add(2*time.Hour)) {
+	// A plan running now or soon starts from the recorder fill in telemetry:
+	// drafts so they plan for data already on board, and approval,
+	// registration and execution so a downlink that failed in the meantime
+	// is noticed before the next acquisition overflows the recorder.
+	if plan.Start.Before(in.Now.Add(2*time.Hour)) && plan.End.After(in.Now) {
 		ids := make([]int, 0, len(sats))
 		for _, s := range sats {
 			ids = append(ids, s.NoradID)
 		}
 		if states, err := p.control.Spacecraft(ctx, ids); err == nil {
 			in.InitialStorageMB = map[int]float64{}
+			in.StorageAsOf = in.Now
 			for _, st := range states {
+				// Stale telemetry (control system outage) is as of its last report.
+				if st.AsOf.Before(in.StorageAsOf) && !st.AsOf.IsZero() {
+					in.StorageAsOf = st.AsOf
+				}
 				if st.StorageMB > 0 {
 					in.InitialStorageMB[st.SatelliteID] = st.StorageMB
 				}

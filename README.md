@@ -136,6 +136,12 @@ constellation, most frequent first (`domain/fault.go`). Each one is:
 | 9 | **Recorder degraded** | Usable capacity shrinks; acquisitions fail "recorder full" (cascades from failed downlinks) | `storage_overflow` against the reduced capacity | Storage checks use the degraded capacity | Downlink sooner, or drop orders |
 | 10 | **Safe mode** | On-board timeline flushed; uplinks rejected until resolved | `satellite_safe_mode` error on every activity in the window | Telemetry `SAFE`; flushed activities shown as missed | Spacecraft team recovers; resolve, then revise |
 
+A full recorder and a full command table are not in the list because they
+are not equipment failures. They are planning errors or knock-on effects of
+the faults above, such as failed downlinks or a degraded recorder. They are
+caught by checks: validation, the registration re-check, the pre-pass
+go/no-go, and rejection on board.
+
 Faults are injected from the Operations view (training) and behave exactly
 like reported ones. Open faults are listed with their runbook and a
 **Resolve** action. The attention list shows the root cause once and does not
@@ -161,6 +167,9 @@ Each one has a regression test.
 | **Four-eyes approval was forgeable** with an `X-Operator` header | `curl -H "X-Operator: bob"` approved your own plan | Sign-in with server-issued session tokens. Identity comes from the token, the header is ignored, and anonymous changes get 401. Demo accounts locally; SSO in production. |
 | **Every read recomputed 24 h of orbit geometry** | ~30 ms per poll; 40 concurrent polls took 1.12 s on 2 cores | Contact predictions cached by element set, stations and window: **~1 ms per poll, 40 concurrent in 0.12 s** |
 | **Startup blocked on CelesTrak** | 10.6 s before the server listened | Listens immediately (24 ms) and seeds in the background; `/readyz` reports readiness |
+| **Registration ignored the live recorder fill**: an approved plan was re-checked from an empty recorder | A downlink failing between approval and registration went unnoticed until the acquisition failed on board with "recorder full" | Every check of a plan that runs now or within 2 h (edit, approve, register, execution) starts from the telemetry fill. Activities that telemetry already reflects are not counted twice. |
+| **Nothing checked a load just before it was sent** | Hours can pass between registration and the pass | **Pre-pass go/no-go**: 10 min before each uplink, what it carries is re-checked against the latest telemetry and orbit data. A failing check raises `uplink_no_go` (attention item with runbook, plus alert) while there is still time to revise. |
+| **On-board command memory was not modelled** | Rolling revisions keep locked commands and add new ones, so the table can overflow | `command_table_full` in validation. The simulated spacecraft rejects a load that doesn't fit (the whole batch fails, as on a real spacecraft). Telemetry shows `CMD used/slots`. |
 | **No detection without a browser open** | Telemetry was processed only on view | A background monitor scans every 5 s and raises deduplicated alerts (log and API; a pager in production), shown as a header bell with acknowledgement |
 
 ![queued registration](docs/registration-queued.png)
@@ -192,10 +201,11 @@ Each one has a regression test.
 | `antenna_conflict` | error | One antenna serves one satellite at a time |
 | `activity_overlap` / `insufficient_slew_time` | error | One thing at a time, ≥ 60 s to re-point (uplink and downlink in the same pass are allowed) |
 | `incidence_out_of_range` / `target_not_visible` | error | SAR needs 15°–45° incidence for the whole acquisition |
-| `imaging_duration`, `duty_cycle_exceeded`, `storage_overflow` | error | 10–60 s acquisitions; ≤ 120 s imaging per orbit; 64 GB recorder |
+| `imaging_duration`, `duty_cycle_exceeded`, `storage_overflow` | error | 10–60 s acquisitions; ≤ 120 s imaging per orbit; 64 GB recorder, **starting from the fill telemetry reports** (also at approval, registration and execution) |
+| `command_table_full` | error | The on-board time-tagged command table (120 slots) must hold everything loaded and not yet executed after each uplink. Commands of locked work already sit there. |
 | `too_late_to_command` | error | New draft activities need ≥ 10 min of lead time |
 | `conflicts_with_registered_plan` / `antenna_booked` | error | Another **registered plan** already commands the satellite or books the antenna (also re-checked at registration) |
-| `committed_contact_at_risk` / `committed_activity_at_risk` | warning | Locked work that a new outage or fault will spoil: plan a replacement |
+| `committed_contact_at_risk` / `committed_activity_at_risk` | warning | Locked work that a new outage, fault or full recorder will spoil: plan a replacement |
 | `satellite_safe_mode`, `payload_unavailable`, `uplink_link_loss`, `control_system_unavailable` | error | Activity falls in a known fault window (see the fault catalog) |
 | `clock_offset`, `downlink_degraded`, `partial_uplink_risk` | warning | Known degradation will impair the activity |
 | `empty_uplink`, `empty_downlink`, `short_downlink` | warning | Wasted contact time |
@@ -344,6 +354,10 @@ make e2e                # Playwright: complete plan → four-eyes approve → re
     crash recovery by lookup, faults marking plans and resolving, revisions
     starting from telemetry storage, alert deduplication and acknowledgement,
     and authentication (forged headers rejected).
+  - On-board resources: **registration blocked when telemetry shows the
+    recorder filled after approval** (this test fails on the old code), the
+    pre-pass `uplink_no_go` raised only inside its window, and the command
+    table limit both planned and enforced on board.
   - End to end on real SGP4 geometry: a nominal closed loop; **proactive
     recovery from a station outage**; a payload failure dropped from the
     revision; **an orbit update invalidating a registered plan**; on-board work

@@ -43,6 +43,12 @@ type SpacecraftLimits struct {
 	CommandLeadTime       time.Duration // commands must be uplinked this long before execution
 	TLEWarnAge            time.Duration // elements this old: predictions are degrading
 	MaxTLEAge             time.Duration // older elements make geometry checks unreliable
+	// CommandTableSlots is the size of the on-board time-tagged command
+	// table. Commands occupy a slot from the end of the uplink that loads
+	// them until they execute.
+	CommandTableSlots int
+	// PrepassCheck is how long before an uplink pass the go/no-go check runs.
+	PrepassCheck time.Duration
 }
 
 // DefaultLimits returns the demo spacecraft's limits.
@@ -63,6 +69,8 @@ func DefaultLimits() SpacecraftLimits {
 		CommandLeadTime:       10 * time.Minute,
 		TLEWarnAge:            24 * time.Hour,
 		MaxTLEAge:             72 * time.Hour,
+		CommandTableSlots:     120,
+		PrepassCheck:          10 * time.Minute,
 	}
 }
 
@@ -96,6 +104,10 @@ type ValidationInput struct {
 	// that starts now inherits it instead of assuming an empty recorder, so
 	// data left by a failed or degraded downlink gets planned for.
 	InitialStorageMB map[int]float64
+	// StorageAsOf is when InitialStorageMB was measured. Acquisitions that
+	// ended and downlinks that started before it are already reflected in
+	// the telemetry, so they are not played again.
+	StorageAsOf time.Time
 }
 
 // ExternalActivity is an activity owned by another registered plan.
@@ -163,6 +175,7 @@ func Validate(in ValidationInput) ValidationReport {
 	v.checkFaults(acts)
 	v.checkExternal(acts)
 	v.checkUplinkCoverage(acts)
+	v.checkCommandTable()
 	v.checkOverlaps(acts)
 	v.checkAntennaConflicts(acts)
 	v.checkDutyCycle(acts)
@@ -436,6 +449,66 @@ func (v *validator) checkUplinkCoverage(acts []Activity) {
 	}
 }
 
+// checkCommandTable checks that the on-board time-tagged command table never
+// overflows. A command takes a slot from the end of the uplink that loads
+// it until it executes. Commands of locked activities are already on board
+// from an earlier registration, so they take a slot from the start.
+func (v *validator) checkCommandTable() {
+	slots := v.in.Limits.CommandTableSlots
+	if slots <= 0 {
+		return
+	}
+	all := slices.Clone(v.in.Plan.Activities)
+	locked := map[string]bool{}
+	uplinks := map[string]Activity{}
+	for i := range all {
+		if all[i].Locked {
+			locked[all[i].ID] = true
+		}
+		all[i].Locked = false
+		if all[i].Type == ActivityUplink {
+			uplinks[all[i].ID] = all[i]
+		}
+	}
+	p := v.in.Plan
+	p.Activities = all
+	cmds, _ := GenerateCommands(p, v.in.Targets, v.in.Stations, v.in.Limits)
+	type slot struct {
+		loaded, executes time.Time
+		sat              int
+	}
+	var held []slot
+	for _, c := range cmds {
+		if locked[c.ActivityID] {
+			held = append(held, slot{loaded: time.Time{}, executes: c.Time, sat: c.SatelliteID})
+		} else if u, ok := uplinks[c.UplinkID]; ok {
+			held = append(held, slot{loaded: u.End, executes: c.Time, sat: c.SatelliteID})
+		}
+	}
+	ids := make([]string, 0, len(uplinks))
+	for id := range uplinks {
+		ids = append(ids, id)
+	}
+	slices.SortFunc(ids, func(a, b string) int { return uplinks[a].End.Compare(uplinks[b].End) })
+	for _, id := range ids {
+		u := uplinks[id]
+		if locked[u.ID] {
+			continue // already sent; the spacecraft is the authority now
+		}
+		n := 0
+		for _, h := range held {
+			if h.sat == u.SatelliteID && !h.loaded.After(u.End) && h.executes.After(u.End) {
+				n++
+			}
+		}
+		if n > slots {
+			v.add(SeverityError, "command_table_full", []string{u.ID},
+				"after the uplink via %s at %s, %s would hold %d time-tagged commands; the on-board table has %d slots. Book a later uplink so later activities load after earlier ones have executed",
+				v.in.Stations[u.StationID].Name, u.End.Format("15:04:05Z"), v.in.Satellites[u.SatelliteID].Name, n, slots)
+		}
+	}
+}
+
 // NeedsCommands reports whether an activity produces on-board commands that
 // must still be uplinked. Uplinks are ground-driven, and locked activities
 // were commanded by an earlier registration.
@@ -554,9 +627,28 @@ func (v *validator) checkDutyCycle(acts []Activity) {
 }
 
 // simulateStorage plays activities forward per satellite: imaging fills the
-// recorder and downlinks drain it. Storage starts empty at the plan start.
+// recorder and downlinks drain it. Storage starts at the telemetry fill
+// (StorageAsOf) when there is one, otherwise empty at the plan start.
 func (v *validator) simulateStorage(acts []Activity) []StorageProfile {
 	lim := v.in.Limits
+	asOf := v.in.StorageAsOf
+	start := v.in.Plan.Start
+	if asOf.After(start) {
+		start = asOf
+	}
+	// alreadyCounted: the telemetry fill already includes this activity.
+	// An acquisition adds its data when it ends, so one still running is
+	// counted here; a downlink already started is not, which errs towards
+	// a fuller recorder.
+	alreadyCounted := func(a Activity) bool {
+		if asOf.IsZero() {
+			return false
+		}
+		if a.Type == ActivityImaging {
+			return !a.End.After(asOf)
+		}
+		return a.Start.Before(asOf)
+	}
 	bySat := map[int][]Activity{}
 	for _, a := range acts {
 		bySat[a.SatelliteID] = append(bySat[a.SatelliteID], a)
@@ -571,12 +663,15 @@ func (v *validator) simulateStorage(acts []Activity) []StorageProfile {
 	for _, id := range ids {
 		sat := v.in.Satellites[id]
 		used := v.in.InitialStorageMB[id]
-		pts := []StoragePoint{{Time: v.in.Plan.Start, UsedMB: used}}
+		pts := []StoragePoint{{Time: start, UsedMB: used}}
 		var pending []string // imaging activities whose data is still on board
 		if used > 0 {
 			pending = append(pending, "")
 		}
 		for _, a := range bySat[id] {
+			if a.Type == ActivityUplink || alreadyCounted(a) {
+				continue
+			}
 			pts = append(pts, StoragePoint{Time: a.Start, UsedMB: used})
 			switch a.Type {
 			case ActivityImaging:
@@ -587,7 +682,12 @@ func (v *validator) simulateStorage(acts []Activity) []StorageProfile {
 				if f, ok := FaultsAt(v.in.Faults, FaultRecorderDegraded, id, "", a.Start); ok {
 					capMB *= f.Magnitude
 				}
-				if used > capMB {
+				if used > capMB && a.Locked {
+					// Committed: it can't be changed, but its data will be lost.
+					v.add(SeverityWarning, "committed_activity_at_risk", []string{a.ID},
+						"committed acquisition on %s would overflow the recorder (%.1f GB of %.0f GB usable); plan a downlink before it or accept the loss",
+						sat.Name, used/1000, capMB/1000)
+				} else if used > capMB {
 					v.add(SeverityError, "storage_overflow", []string{a.ID},
 						"%s recorder would hold %.1f GB after this acquisition; usable capacity is %.0f GB — schedule a downlink first",
 						sat.Name, used/1000, capMB/1000)

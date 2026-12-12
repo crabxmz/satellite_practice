@@ -2,6 +2,7 @@ package domain
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -110,6 +111,9 @@ type ReconcileInput struct {
 	Satellites map[int]Satellite
 	Faults     []Fault
 	Now        time.Time
+	// PrepassCheck is how long before an uplink pass the go/no-go check
+	// runs (default 10 min).
+	PrepassCheck time.Duration
 }
 
 // ExecutionReport is the plan reconciled with what actually happened.
@@ -311,10 +315,81 @@ func ReconcileFull(in ReconcileInput) ExecutionReport {
 			reasons = append(reasons, is.Message)
 		}
 	}
+	// Pre-pass go/no-go: shortly before each uplink, re-check what it is
+	// about to load against the latest telemetry and orbit data. A load that
+	// will fail on board (recorder full, command table full, geometry gone)
+	// is caught while there is still time to revise, not after the fact.
+	window := in.PrepassCheck
+	if window <= 0 {
+		window = 10 * time.Minute
+	}
+	carried := map[string][]string{} // uplink ID -> activity IDs it loads
+	for _, c := range p.Commands {
+		if !slices.Contains(carried[c.UplinkID], c.ActivityID) {
+			carried[c.UplinkID] = append(carried[c.UplinkID], c.ActivityID)
+		}
+	}
+	seenBatch := map[string]bool{}
+	for _, st := range statuses {
+		for _, b := range st.Batches {
+			if seenBatch[b.UplinkID] {
+				continue
+			}
+			seenBatch[b.UplinkID] = true
+			if b.State != BatchScheduled || !b.Start.After(now) || b.Start.After(now.Add(window)) {
+				continue
+			}
+			loads := append([]string{b.UplinkID}, carried[b.UplinkID]...)
+			var hits, why []string
+			for _, is := range validation.Issues {
+				if is.Severity != SeverityError {
+					continue
+				}
+				if faultCodes[is.Code] && !slices.ContainsFunc(is.ActivityIDs, func(id string) bool { return !explained[id] }) {
+					continue // the fault item already says it
+				}
+				hit := false
+				for _, id := range is.ActivityIDs {
+					if slices.Contains(loads, id) {
+						hit = true
+						if !slices.Contains(hits, id) {
+							hits = append(hits, id)
+						}
+					}
+				}
+				if hit && !slices.Contains(why, is.Message) {
+					why = append(why, is.Message)
+				}
+			}
+			if len(hits) == 0 {
+				continue
+			}
+			reason := strings.Join(why[:min(2, len(why))], "; ")
+			if len(why) > 2 {
+				reason += fmt.Sprintf("; and %d more", len(why)-2)
+			}
+			ids := append([]string{b.UplinkID}, slices.DeleteFunc(hits, func(id string) bool { return id == b.UplinkID })...)
+			rep.Attention = append(rep.Attention, Attention{
+				Severity: SeverityError, Code: "uplink_no_go", ActivityIDs: ids, Action: "revise",
+				Message: fmt.Sprintf("Pre-pass check NO-GO: uplink via %s to %s at %s (in %d min) would load commands that will fail on board: %s.",
+					stationName(b.StationID), satName(b.SatelliteID), b.Start.Format("15:04:05Z"), int(math.Ceil(b.Start.Sub(now).Minutes())), reason),
+				Runbook: []string{
+					"Read the failed checks above: they use the latest telemetry (recorder fill, command table) and orbit data.",
+					"Create a recovery revision. Committed work stays locked; fix or drop the failing activities (for example, book a downlink before the acquisition, or a later uplink).",
+					"Approve and register the revision before the pass's registration cut-off, 2 min before it starts. It replaces the pending load.",
+					"No time left: let the pass go, accept the failed activity, and record it in the shift log.",
+				},
+			})
+		}
+	}
+
 	// Committed work that current data says will fail: it can no longer be
 	// changed, but a replacement can be planned before it happens.
 	for _, is := range validation.Issues {
-		if is.Code != "committed_contact_at_risk" {
+		if is.Code != "committed_contact_at_risk" && is.Code != "committed_activity_at_risk" {
+			continue
+		}
+		if is.Code == "committed_activity_at_risk" && explained[is.ActivityIDs[0]] {
 			continue
 		}
 		if s := rep.States[is.ActivityIDs[0]]; s == ActPlanned || s == ActOnBoard {

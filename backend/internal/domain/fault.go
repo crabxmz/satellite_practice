@@ -291,6 +291,10 @@ type SpacecraftState struct {
 	CapacityMB     float64
 	ClockOffsetSec float64
 	PayloadOK      bool
-	AsOf           time.Time
-	Stale          bool
+	// CommandsOnBoard is how many time-tagged commands wait in the
+	// on-board table, which has CommandSlots slots.
+	CommandsOnBoard int
+	CommandSlots    int
+	AsOf            time.Time
+	Stale           bool
 }

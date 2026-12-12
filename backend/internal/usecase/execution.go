@@ -69,7 +69,7 @@ func (p *Planner) Execution(ctx context.Context, planID string) (ExecutionView, 
 	now := p.now().UTC()
 	rep := domain.ReconcileFull(domain.ReconcileInput{
 		Plan: plan, Statuses: chain, Validation: validation, Targets: in.Targets, Stations: in.Stations,
-		Satellites: in.Satellites, Faults: in.Faults, Now: now,
+		Satellites: in.Satellites, Faults: in.Faults, Now: now, PrepassCheck: in.Limits.PrepassCheck,
 	})
 
 	v := ExecutionView{Plan: plan, Report: rep, Validation: validation, AsOf: now}

@@ -60,7 +60,7 @@ const CATALOG = [
   { kind: "station_outage", title: "Ground station outage", category: "Ground segment", scope: "station", severity: "error", detection: "d", effect: "Uplinks and downlinks fail.", runbook: ["a", "b"] },
   { kind: "safe_mode", title: "Spacecraft safe mode", category: "Spacecraft", scope: "satellite", severity: "error", detection: "d", effect: "The on-board timeline is flushed.", runbook: ["a", "b"] },
 ];
-const CRAFT = [{ satelliteId: 99001, mode: "SAFE", storageMB: 6000, capacityMB: 64000, clockOffsetSec: 0, payloadOk: true, asOf: "2026-12-10T10:05:00Z", stale: false }];
+const CRAFT = [{ satelliteId: 99001, mode: "SAFE", storageMB: 6000, capacityMB: 64000, clockOffsetSec: 0, payloadOk: true, commandsOnBoard: 110, commandSlots: 120, asOf: "2026-12-10T10:05:00Z", stale: false }];
 const ALERTS = [{ id: 7, time: "2026-12-10T10:01:00Z", planId: "PLN-0001", severity: "error", code: "safe_mode", message: "Safe mode on SAR-DEMO-1", activityIds: [] }];
 
 function fakeApi() {
@@ -151,6 +151,8 @@ describe("OperationsView", () => {
     render(<OperationsView operator="ops" now={new Date("2026-12-10T10:05:00Z")} onOpenPlan={() => {}} />);
     const strip = await screen.findByLabelText("Spacecraft telemetry");
     expect(await within(strip).findByText("SAFE")).toBeInTheDocument();
+    // 110 of 120 command slots in use is flagged before the table fills.
+    expect(within(strip).getByText("CMD 110/120")).toHaveClass("warn");
     expect((await screen.findAllByTestId("fault-band")).some((b) => b.dataset.kind === "safe_mode")).toBe(true);
     const alerts = await screen.findByRole("region", { name: "Alerts" });
     await userEvent.click(within(alerts).getByRole("button", { name: "Acknowledge" }));

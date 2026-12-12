@@ -357,6 +357,7 @@ func (s *Simulated) Spacecraft(ctx context.Context, satellites []int) ([]domain.
 		if c, ok := s.craft[id]; ok {
 			st.StorageMB = math.Round(c.storageMB)
 		}
+		st.CommandsOnBoard, st.CommandSlots = s.commandsOnBoard(id), s.cfg.Limits.CommandTableSlots
 		if _, ok := domain.FaultsAt(faults, domain.FaultSafeMode, id, "", asOf); ok {
 			st.Mode = "SAFE"
 		}
@@ -543,6 +544,19 @@ func (s *Simulated) resolveUplink(r *registration, b *domain.BatchStatus, faults
 		fail("no acknowledgement from spacecraft (RF link lost)")
 		return
 	}
+	// The spacecraft rejects a load that does not fit its command table.
+	if slots := s.cfg.Limits.CommandTableSlots; slots > 0 {
+		need := 0
+		for _, c := range r.cmds {
+			if c.UplinkID == b.UplinkID && c.State == domain.CmdPending {
+				need++
+			}
+		}
+		if used := s.commandsOnBoard(b.SatelliteID); used+need > slots {
+			fail(fmt.Sprintf("load rejected: command table full (%d of %d slots in use, load needs %d)", used, slots, need))
+			return
+		}
+	}
 	partial, hasPartial := domain.FaultsAt(faults, domain.FaultPartialUplink, b.SatelliteID, "", b.End)
 	loaded, lost := 0, 0
 	for i := range r.cmds {
@@ -569,6 +583,19 @@ func (s *Simulated) resolveUplink(r *registration, b *domain.BatchStatus, faults
 		b.State = domain.BatchOnBoard
 		r.event(b.End, b.SatelliteID, b.UplinkID, "uplink_ack", "", fmt.Sprintf("Uplink via %s acknowledged: %d commands loaded and verified", b.StationID, loaded))
 	}
+}
+
+// commandsOnBoard counts the commands waiting in a satellite's on-board table.
+func (s *Simulated) commandsOnBoard(sat int) int {
+	n := 0
+	for _, id := range s.order {
+		for _, c := range s.regs[id].cmds {
+			if c.SatelliteID == sat && c.State == domain.CmdOnBoard {
+				n++
+			}
+		}
+	}
+	return n
 }
 
 var milestones = map[string]string{
