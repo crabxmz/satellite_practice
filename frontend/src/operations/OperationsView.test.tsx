@@ -61,7 +61,10 @@ const CATALOG = [
   { kind: "safe_mode", title: "Spacecraft safe mode", category: "Spacecraft", scope: "satellite", severity: "error", detection: "d", effect: "The on-board timeline is flushed.", runbook: ["a", "b"] },
 ];
 const CRAFT = [{ satelliteId: 99001, mode: "SAFE", storageMB: 6000, capacityMB: 64000, clockOffsetSec: 0, payloadOk: true, commandsOnBoard: 110, commandSlots: 120, asOf: "2026-12-10T10:05:00Z", stale: false }];
-const ALERTS = [{ id: 7, time: "2026-12-10T10:01:00Z", planId: "PLN-0001", severity: "error", code: "safe_mode", message: "Safe mode on SAR-DEMO-1", activityIds: [] }];
+const ALERTS = [
+  { id: 7, time: "2026-12-10T10:01:00Z", planId: "PLN-0001", severity: "error", code: "safe_mode", message: "Safe mode on SAR-DEMO-1", activityIds: [] },
+  { id: 8, time: "2026-12-10T10:02:00Z", planId: "PLN-0003", severity: "error", code: "station_outage", message: "Svalbard outage hits the afternoon plan", activityIds: [] },
+];
 
 function fakeApi() {
   const calls: { method: string; url: string; operator?: string; body?: string }[] = [];
@@ -108,6 +111,20 @@ describe("OperationsView", () => {
     const post = calls.find((c) => c.method === "POST" && c.url.endsWith("/revisions"))!;
     expect(post.operator).toBe("carol");
     expect(onOpenPlan).toHaveBeenCalledWith("PLN-0009");
+  });
+
+  it("names affected activities readably and keeps other plans' alerts out of this plan's view", async () => {
+    fakeApi();
+    render(<OperationsView operator="ops" now={new Date("2026-12-10T10:05:00Z")} onOpenPlan={() => {}} />);
+    const attention = await screen.findByRole("region", { name: "Needs attention" });
+    expect(await within(attention).findByRole("button", { name: "ACQ Tokyo Bay port 10:00" })).toBeInTheDocument();
+    expect(within(attention).getByRole("button", { name: "DL svb 10:20" })).toBeInTheDocument();
+
+    const alerts = await screen.findByRole("region", { name: "Alerts" });
+    expect(await within(alerts).findByText("Safe mode on SAR-DEMO-1")).toBeInTheDocument();
+    expect(within(alerts).queryByText(/afternoon plan/)).not.toBeInTheDocument();
+    await userEvent.click(within(alerts).getByRole("button", { name: "+ 1 unacknowledged on other plans" }));
+    expect(within(alerts).getByText(/afternoon plan/)).toBeInTheDocument();
   });
 
   it("shows execution state on the timeline, uplink batches and telemetry", async () => {

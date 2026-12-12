@@ -64,6 +64,15 @@ export function OperationsView({ operator, now, onOpenPlan }: Props) {
   const targets = useMemo(() => new Map((targetsQ.data ?? []).map((t) => [t.id, t])), [targetsQ.data]);
   const summary = registered.find((p) => p.id === planId);
 
+  // "ACQ Tokyo Bay port 10:55" instead of an opaque activity ID.
+  const describe = (id: string) => {
+    const a = plan?.activities.find((x) => x.id === id);
+    if (!a) return id;
+    const at = utcTime(a.start).slice(0, 5);
+    if (a.type === "imaging") return `ACQ ${targets.get(a.targetId ?? "")?.name ?? a.targetId} ${at}`;
+    return `${a.type === "uplink" ? "UL" : "DL"} ${a.stationId ?? ""} ${at}`;
+  };
+
   const focus = (activityId: string) => {
     setSelected(activityId);
     const a = plan?.activities.find((x) => x.id === activityId);
@@ -93,6 +102,7 @@ export function OperationsView({ operator, now, onOpenPlan }: Props) {
           busy={busy}
           onRecover={recover}
           onFocus={focus}
+          describe={describe}
           onOpenPlan={onOpenPlan}
           plans={plans.data ?? []}
           onResolve={async (faultId) => {
@@ -106,6 +116,7 @@ export function OperationsView({ operator, now, onOpenPlan }: Props) {
           }}
         />
         <AlertList
+          planId={planId}
           alerts={alertsQ.data ?? []}
           operator={operator}
           onAck={async (id) => {
@@ -229,10 +240,12 @@ function AttentionPanel({
   busy,
   onRecover,
   onFocus,
+  describe,
   onOpenPlan,
   plans,
   onResolve,
 }: {
+  describe: (id: string) => string;
   exec: Execution | undefined;
   summary: PlanSummary | undefined;
   operator: string;
@@ -273,13 +286,7 @@ function AttentionPanel({
                 Mark fault resolved
               </button>
             )}
-            <div className="att-ids">
-              {a.activityIds.slice(0, 6).map((id) => (
-                <button key={id} type="button" className="id-chip" onClick={() => onFocus(id)}>
-                  {id}
-                </button>
-              ))}
-            </div>
+            <AffectedList ids={a.activityIds} describe={describe} onFocus={onFocus} />
           </li>
         ))}
       </ul>
@@ -405,14 +412,48 @@ function SpacecraftStrip({ states, nameOf }: { states: SpacecraftState[]; nameOf
 }
 
 /** Alerts raised by the background monitor, newest first. */
-function AlertList({ alerts, operator, onAck }: { alerts: Alert[]; operator: string; onAck: (id: number) => void }) {
-  const open = alerts.filter((a) => !a.ackedBy);
+/** Affected activities as readable chips; long lists collapse behind "+N more". */
+function AffectedList({ ids, describe, onFocus }: { ids: string[]; describe: (id: string) => string; onFocus: (id: string) => void }) {
+  const [all, setAll] = useState(false);
+  if (ids.length === 0) return null;
+  const shown = all ? ids : ids.slice(0, 6);
+  return (
+    <div className="att-ids" aria-label={`${ids.length} affected activities`}>
+      {shown.map((id) => (
+        <button key={id} type="button" className="id-chip" title={id} onClick={() => onFocus(id)}>
+          {describe(id)}
+        </button>
+      ))}
+      {ids.length > 6 && (
+        <button type="button" className="id-chip more" onClick={() => setAll(!all)}>
+          {all ? "show less" : `+${ids.length - 6} more`}
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** Alerts for the plan on screen (plus ones not tied to a plan); other plans' alerts are one click away. */
+function AlertList({ alerts, planId, operator, onAck }: { alerts: Alert[]; planId?: string; operator: string; onAck: (id: number) => void }) {
+  const [everyPlan, setEveryPlan] = useState(false);
   if (alerts.length === 0) return null;
+  const mine = alerts.filter((a) => !a.planId || a.planId === planId);
+  const others = alerts.filter((a) => !a.ackedBy).length - mine.filter((a) => !a.ackedBy).length;
+  const list = everyPlan ? alerts : mine;
+  const open = list.filter((a) => !a.ackedBy);
   return (
     <section className="alerts" aria-label="Alerts">
-      <h2>Alerts ({open.length} unacknowledged)</h2>
+      <h2>
+        Alerts{everyPlan || !planId ? "" : ` · ${planId}`} ({open.length} unacknowledged)
+      </h2>
+      {planId && (others > 0 || everyPlan) && (
+        <button type="button" className="link-btn" onClick={() => setEveryPlan(!everyPlan)}>
+          {everyPlan ? `Only ${planId}` : `+ ${others} unacknowledged on other plans`}
+        </button>
+      )}
+      {list.length === 0 && <p className="hint">No alerts for this plan.</p>}
       <ul className="alert-list">
-        {alerts.slice(0, 8).map((a) => (
+        {list.slice(0, 8).map((a) => (
           <li key={a.id} className={`${a.severity}${a.ackedBy ? " acked" : ""}`}>
             <span className="alert-time">{utcTime(a.time).slice(0, 5)}Z</span> <code>{a.code}</code> {a.planId}
             <div className="alert-msg">{a.message}</div>

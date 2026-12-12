@@ -180,3 +180,72 @@ func TestCommandTableLimitIsPlannedAndEnforced(t *testing.T) {
 		}
 	}
 }
+
+// Two registered plans and a long ground station outage: each plan's
+// error view lists only its own activities, including those whose commands
+// the lost uplinks were to carry, and a plan the outage misses stays clean.
+func TestStationOutageIsScopedPerPlan(t *testing.T) {
+	e := newEnv(t, 0, 0)
+	ctx := context.Background()
+	a := registeredPlan(t, e) // today
+
+	// Tomorrow's plan on the same satellites and stations.
+	v, err := e.pl.CreatePlan(ctx, "alice", "Tomorrow", now.Add(26*time.Hour), 12*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opps, _ := e.pl.Opportunities(ctx, "ORD-104", now.Add(27*time.Hour), 10*time.Hour)
+	o := opps[0]
+	v, _ = e.pl.AddActivities(ctx, "alice", v.Plan.ID, v.Plan.Version, []usecase.NewActivity{{Type: domain.ActivityImaging, SatelliteID: o.SatelliteID, TargetID: "ORD-104", Start: o.SuggestedStart, End: o.SuggestedEnd}})
+	props, _ := e.pl.ProposeContacts(ctx, v.Plan.ID)
+	v = acceptAll(t, e.pl, "alice", v, props)
+	if v, err = e.pl.Approve(ctx, "bob", v.Plan.ID, v.Plan.Version); err != nil {
+		t.Fatal(err)
+	}
+	b, err := e.pl.Register(ctx, "bob", v.Plan.ID, v.Plan.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// An 8-hour outage at the station of today's uplink.
+	up := byType(a.Plan, domain.ActivityUplink)[0]
+	if _, err := e.pl.InjectFault(ctx, "ops", usecase.FaultRequest{Kind: domain.FaultStationOutage, StationID: up.StationID, From: up.Start.Add(-time.Hour), Duration: 8 * time.Hour, Reason: "radome heater"}); err != nil {
+		t.Fatal(err)
+	}
+
+	exA, _ := e.pl.Execution(ctx, a.Plan.ID)
+	i := slices.IndexFunc(exA.Report.Attention, func(x domain.Attention) bool { return x.Code == string(domain.FaultStationOutage) })
+	if i < 0 {
+		t.Fatalf("today's plan: attention %v", attentionCodes(exA))
+	}
+	ids := exA.Report.Attention[i].ActivityIDs
+	inA := map[string]bool{}
+	for _, x := range a.Plan.Activities {
+		inA[x.ID] = true
+	}
+	for _, id := range ids {
+		if !inA[id] {
+			t.Errorf("today's plan lists %s, which is not its activity", id)
+		}
+	}
+	// The uplink is lost, and so is every activity it was to command.
+	img := byType(a.Plan, domain.ActivityImaging)[0]
+	if !slices.Contains(ids, up.ID) || !slices.Contains(ids, img.ID) {
+		t.Errorf("affected %v, want the uplink %s and the acquisition %s it carries", ids, up.ID, img.ID)
+	}
+	view, _ := e.pl.GetPlan(ctx, a.Plan.ID)
+	if !slices.ContainsFunc(view.Report.Issues, func(is domain.Issue) bool { return is.Code == "uplink_lost" && is.ActivityIDs[0] == img.ID }) {
+		t.Errorf("validation does not mark the acquisition as uplink_lost: %+v", view.Report.Issues)
+	}
+
+	exB, _ := e.pl.Execution(ctx, b.Plan.ID)
+	if len(exB.Report.Attention) != 0 {
+		t.Errorf("tomorrow's plan is outside the outage but shows %v", attentionCodes(exB))
+	}
+	raised, _ := e.pl.ScanAlerts(ctx)
+	for _, al := range raised {
+		if al.PlanID == b.Plan.ID {
+			t.Errorf("false alert on the unaffected plan: %+v", al)
+		}
+	}
+}

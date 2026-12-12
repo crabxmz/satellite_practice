@@ -203,9 +203,27 @@ func ReconcileFull(in ReconcileInput) ExecutionReport {
 		}
 		var ids []string
 		for _, a := range p.Activities {
-			if f.Affects(a.SatelliteID, a.StationID) && f.Overlaps(a.Start, a.End) && !spec.Instant {
+			if f.Hits(a) {
 				ids = append(ids, a.ID)
 			}
+		}
+		// Activities whose commands a dead uplink was to deliver are lost too.
+		direct := len(ids)
+		if f.KillsUplinks() {
+			for _, c := range p.Commands {
+				if slices.Contains(ids[:direct], c.UplinkID) && !slices.Contains(ids, c.ActivityID) {
+					ids = append(ids, c.ActivityID)
+				}
+			}
+		}
+		// A fault that touches none of this plan's activities is not this
+		// plan's problem (an orbit update is still worth a note).
+		if len(ids) == 0 && !spec.Instant {
+			continue
+		}
+		knock := ""
+		if n := len(ids) - direct; n > 0 {
+			knock = fmt.Sprintf(" %d more activit%s depend on its uplinks and will not run.", n, plural(n, "y", "ies"))
 		}
 		reason := ""
 		if f.Reason != "" {
@@ -217,7 +235,7 @@ func ReconcileFull(in ReconcileInput) ExecutionReport {
 		}
 		rep.Attention = append(rep.Attention, Attention{
 			Severity: spec.Severity, Code: string(f.Kind), FaultID: f.ID, Action: action, Runbook: spec.Runbook, ActivityIDs: ids,
-			Message: fmt.Sprintf("%s %s%s. %s", f.Describe(satName, stationName), when, reason, spec.Effect),
+			Message: fmt.Sprintf("%s %s%s. %s%s", f.Describe(satName, stationName), when, reason, spec.Effect, knock),
 		})
 	}
 	for _, st := range statuses {
@@ -295,7 +313,7 @@ func ReconcileFull(in ReconcileInput) ExecutionReport {
 		}
 	}
 	faultCodes := map[string]bool{"satellite_safe_mode": true, "payload_unavailable": true, "uplink_link_loss": true,
-		"control_system_unavailable": true, "station_outage": true, "clock_offset": true, "downlink_degraded": true, "partial_uplink_risk": true}
+		"control_system_unavailable": true, "station_outage": true, "clock_offset": true, "downlink_degraded": true, "partial_uplink_risk": true, "uplink_lost": true}
 	var invalid, reasons []string
 	for _, is := range validation.Issues {
 		if is.Severity != SeverityError {

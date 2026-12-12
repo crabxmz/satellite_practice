@@ -142,6 +142,20 @@ the faults above, such as failed downlinks or a degraded recorder. They are
 caught by checks: validation, the registration re-check, the pre-pass
 go/no-go, and rejection on board.
 
+**Each plan sees only its own impact.** A fault appears on a plan only if it
+hits one of that plan's activities during the fault window. It counts the
+activities hit directly plus those whose commands a lost uplink was to
+carry (`uplink_lost`). Tested live with three registered plans and an 8-hour
+Svalbard outage:
+- today's plan lost 11 activities (5 direct, 6 through lost uplinks);
+- a second plan for today lost all 7, because its only uplink was via Svalbard;
+- tomorrow's plan stayed clean.
+
+Alerts in Operations are filtered to the selected plan; the header bell is
+the inbox for all plans.
+
+![per-plan fault views](docs/fault-per-plan.png)
+
 **In Planning**, where the operator revises, a fault shows up in five places:
 - a banner chip that pans the chart to the fault;
 - a mark on the overview strip, so faults outside the visible time range are not missed;

@@ -176,6 +176,7 @@ func Validate(in ValidationInput) ValidationReport {
 	v.checkFaults(acts)
 	v.checkExternal(acts)
 	v.checkUplinkCoverage(acts)
+	v.checkLostUplinks(acts)
 	v.checkCommandTable()
 	v.checkOverlaps(acts)
 	v.checkAntennaConflicts(acts)
@@ -449,6 +450,47 @@ func (v *validator) checkUplinkCoverage(acts []Activity) {
 			v.add(SeverityWarning, "empty_uplink", []string{u.ID}, "uplink via %s carries no commands; the contact could be released",
 				v.in.Stations[u.StationID].Name)
 		}
+	}
+}
+
+// checkLostUplinks: an uplink that a fault will kill delivers nothing, so
+// every activity whose commands it carries fails too. Flagging them makes
+// the real size of the problem visible when revising.
+func (v *validator) checkLostUplinks(acts []Activity) {
+	dead := map[string]string{} // uplink ID -> why
+	for _, is := range v.issues {
+		switch is.Code {
+		case "station_outage", "uplink_link_loss", "control_system_unavailable", "satellite_safe_mode":
+			for _, id := range is.ActivityIDs {
+				if _, ok := dead[id]; !ok {
+					dead[id] = is.Code
+				}
+			}
+		}
+	}
+	if len(dead) == 0 {
+		return
+	}
+	byID := map[string]Activity{}
+	for _, a := range acts {
+		byID[a.ID] = a
+	}
+	for _, a := range acts {
+		if !NeedsCommands(a) {
+			continue
+		}
+		up := CarryingUplink(acts, a, v.in.Limits.UplinkMargin)
+		why, ok := dead[up]
+		if !ok || byID[up].Type != ActivityUplink {
+			continue
+		}
+		if _, own := dead[a.ID]; own {
+			continue // already flagged by the fault itself
+		}
+		u := byID[up]
+		v.add(SeverityError, "uplink_lost", []string{a.ID},
+			"%s on %s depends on the uplink via %s at %s, which will fail (%s): its commands will not be delivered. Delete that uplink and auto-schedule contacts to pick another",
+			a.Type, v.in.Satellites[a.SatelliteID].Name, v.in.Stations[u.StationID].Name, u.Start.Format("15:04Z"), strings.ReplaceAll(why, "_", " "))
 	}
 }
 

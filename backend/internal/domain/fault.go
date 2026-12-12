@@ -233,6 +233,36 @@ func (f Fault) Affects(satID int, stationID string) bool {
 	}
 }
 
+// Hits reports whether the fault spoils this activity directly: the right
+// satellite or station, an activity type the fault acts on, and overlapping
+// in time. (Activities that depend on a spoiled uplink are found separately.)
+func (f Fault) Hits(a Activity) bool {
+	spec, _ := Spec(f.Kind)
+	if spec.Instant || !f.Affects(a.SatelliteID, a.StationID) || !f.Overlaps(a.Start, a.End) {
+		return false
+	}
+	switch f.Kind {
+	case FaultSCSOutage, FaultUplinkLoss, FaultPartialUplink:
+		return a.Type == ActivityUplink
+	case FaultDownlinkDegraded:
+		return a.Type == ActivityDownlink
+	case FaultPayload, FaultClockDrift:
+		return a.Type == ActivityImaging
+	case FaultRecorderDegraded:
+		return a.Type != ActivityUplink
+	}
+	return true // station outage, safe mode
+}
+
+// KillsUplinks reports whether an uplink hit by this fault delivers nothing.
+func (f Fault) KillsUplinks() bool {
+	switch f.Kind {
+	case FaultStationOutage, FaultUplinkLoss, FaultSCSOutage, FaultSafeMode:
+		return true
+	}
+	return false
+}
+
 // Describe is a short human label, e.g. "Safe mode · SAR-DEMO-2".
 func (f Fault) Describe(satName func(int) string, stationName func(string) string) string {
 	spec, _ := Spec(f.Kind)
