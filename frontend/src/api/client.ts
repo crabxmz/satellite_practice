@@ -19,6 +19,7 @@ import type {
   PlanView,
   Proposal,
   Target,
+  NewOrder,
 } from "./planTypes";
 
 export class ApiError extends Error {
@@ -147,6 +148,7 @@ export const api = {
     operator: string,
     body: { kind: FaultKind; satelliteId?: number; stationId?: string; from?: Date; durationMinutes: number; magnitude?: number; reason?: string },
   ) => request<Fault>("POST", "/faults", { operator, body: { ...body, from: body.from ? iso(body.from) : undefined } }),
+  createOrder: (operator: string, body: NewOrder) => request<Target>("POST", "/targets", { operator, body }),
   resolveFault: (operator: string, id: string) => request<Fault>("POST", `/faults/${id}/resolve`, { operator }),
   spacecraft: (signal?: AbortSignal) => getJSON<SpacecraftState[]>("/spacecraft", undefined, signal),
   alerts: (signal?: AbortSignal) => getJSON<Alert[]>("/alerts", undefined, signal),

@@ -31,6 +31,7 @@ type PlanRepository interface {
 type TargetRepository interface {
 	List(ctx context.Context) ([]domain.Target, error)
 	Get(ctx context.Context, id string) (domain.Target, error)
+	Add(ctx context.Context, t domain.Target) (domain.Target, error)
 }
 
 // RegistrationRequest is what the planning subsystem hands to the satellite

@@ -16,6 +16,8 @@ import (
 // PlanningService is the subset of the planner used by the handlers.
 type PlanningService interface {
 	Targets(ctx context.Context) ([]domain.Target, error)
+	OrderBook(ctx context.Context) ([]usecase.Order, error)
+	CreateOrder(ctx context.Context, actor string, r usecase.OrderRequest) (domain.Target, error)
 	Limits() domain.SpacecraftLimits
 	Opportunities(ctx context.Context, targetID string, start time.Time, d time.Duration) ([]usecase.Opportunity, error)
 	ListPlans(ctx context.Context) ([]domain.Plan, error)
@@ -49,16 +51,46 @@ type planHandlers struct {
 }
 
 func (h *planHandlers) targets(w http.ResponseWriter, r *http.Request) {
-	list, err := h.svc.Targets(r.Context())
+	list, err := h.svc.OrderBook(r.Context())
 	if err != nil {
 		h.fail(w, r, err)
 		return
 	}
 	out := make([]targetDTO, len(list))
-	for i, t := range list {
-		out[i] = toTarget(t)
+	for i, o := range list {
+		out[i] = toTarget(o.Target)
+		out[i].Plans = make([]orderPlanDTO, len(o.Plans))
+		for k, p := range o.Plans {
+			out[i].Plans[k] = orderPlanDTO{PlanID: p.PlanID, Name: p.Name, Revision: p.Revision, Status: string(p.Status), Acquisitions: p.Acquisitions, First: p.First}
+		}
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+type createOrderReq struct {
+	Name     string  `json:"name"`
+	Customer string  `json:"customer"`
+	Lat      float64 `json:"lat"`
+	Lon      float64 `json:"lon"`
+	Priority int     `json:"priority"`
+	Mode     string  `json:"mode"`
+}
+
+func (h *planHandlers) createOrder(w http.ResponseWriter, r *http.Request) {
+	var req createOrderReq
+	if !h.decode(w, r, &req) {
+		return
+	}
+	t, err := h.svc.CreateOrder(r.Context(), operator(r), usecase.OrderRequest{
+		Name: req.Name, Customer: req.Customer, LatDeg: req.Lat, LonDeg: req.Lon, Priority: req.Priority, Mode: domain.ImagingMode(req.Mode),
+	})
+	if err != nil {
+		h.failPlan(w, r, err)
+		return
+	}
+	dto := toTarget(t)
+	dto.Plans = []orderPlanDTO{}
+	writeJSON(w, http.StatusCreated, dto)
 }
 
 func (h *planHandlers) limits(w http.ResponseWriter, _ *http.Request) {
@@ -373,6 +405,8 @@ func (h *planHandlers) failPlan(w http.ResponseWriter, r *http.Request, err erro
 		writeError(w, http.StatusConflict, "version_conflict", err.Error())
 	case errors.Is(err, domain.ErrFourEyes):
 		writeError(w, http.StatusForbidden, "four_eyes", err.Error())
+	case errors.Is(err, domain.ErrDuplicate):
+		writeError(w, http.StatusConflict, "duplicate", err.Error())
 	case errors.Is(err, domain.ErrInvalidState), errors.Is(err, domain.ErrFaultResolved):
 		writeError(w, http.StatusConflict, "invalid_state", err.Error())
 	case errors.As(err, &blocked):

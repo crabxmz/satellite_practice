@@ -30,7 +30,10 @@ interface Props {
 export function PlanWorkspace({ operator, now, focusPlanId }: Props) {
   const plans = usePolling((s) => api.plans(s), REFRESH_MS);
   const faultsQ = usePolling((s) => api.faults(s), 10_000);
-  const targetsQ = usePolling((s) => api.targets(s), 10 * 60_000);
+  const [orderTick, setOrderTick] = useState(0);
+  // Order bindings change whenever any plan changes, so refresh with the open
+  // plan's version and on a short timer for other operators' edits.
+  const targetsQ = usePolling((s) => api.targets(s), 15_000, [orderTick]);
   const stationsQ = usePolling((s) => api.groundStations(s), 10 * 60_000);
   const fleetQ = usePolling((s) => api.satellites(s), 60_000);
 
@@ -91,6 +94,8 @@ export function PlanWorkspace({ operator, now, focusPlanId }: Props) {
 
   // Commands and diff follow the plan version.
   const versionKey = plan ? `${plan.id}@${plan.version}` : "";
+  // An edit to the open plan can bind or unbind orders: refresh the order book.
+  useEffect(() => setOrderTick((t) => t + 1), [versionKey]);
   useEffect(() => {
     if (!plan) return;
     const ctrl = new AbortController();
@@ -279,6 +284,16 @@ export function PlanWorkspace({ operator, now, focusPlanId }: Props) {
           addDisabledReason={actions.edit.reason}
           onHover={setHoverOpp}
           onAdd={addOpportunity}
+          currentPlanId={planId}
+          onOpenPlan={setPlanId}
+          canCreate={!!operator.trim()}
+          createDisabledReason="Sign in to add orders"
+          onCreate={async (o) => {
+            const created = await api.createOrder(operator, o);
+            setOrderTick((t) => t + 1);
+            setTarget(created.id);
+            setNotice({ kind: "ok", text: `Order ${created.id} · ${created.name} created. Its imaging opportunities are listed below.` });
+          }}
         />
       </aside>
 

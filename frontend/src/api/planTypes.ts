@@ -13,6 +13,27 @@ export interface Target {
   lon: number;
   priority: number;
   mode: "stripmap" | "spotlight";
+  /** Live (not superseded) plans that image this order, earliest first. */
+  plans?: OrderPlanRef[];
+  createdBy?: string;
+}
+
+export interface OrderPlanRef {
+  planId: string;
+  name: string;
+  revision: number;
+  status: PlanStatus;
+  acquisitions: number;
+  first: string;
+}
+
+export interface NewOrder {
+  name: string;
+  customer: string;
+  lat: number;
+  lon: number;
+  priority: number;
+  mode: "stripmap" | "spotlight";
 }
 
 export interface Limits {

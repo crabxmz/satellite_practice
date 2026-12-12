@@ -199,18 +199,27 @@ Each one has a regression test.
 
 ## Planning features
 
-1. **Orders → opportunities.** For each satellite, windows when the target is at
+1. **Order book.**
+   - Each order lists every live plan that images it, for example
+     `PLN-0001 · reg` or `PLN-0003 · draft ×2`. The open plan is
+     highlighted, and clicking a chip opens that plan.
+   - Orders in no plan are flagged "not planned".
+   - **+ New order** adds a customer order (name, customer, location,
+     priority, mode); its imaging opportunities appear right away.
+
+   ![order book](docs/order-book.png)
+2. **Orders → opportunities.** For each satellite, windows when the target is at
    15°–45° SAR incidence; one click adds an acquisition centred on the best
    geometry.
-2. **Timeline editing.** Drag, ±10 s arrow-key nudges, Ctrl+wheel zoom, and an
+3. **Timeline editing.** Drag, ±10 s arrow-key nudges, Ctrl+wheel zoom, and an
    overview strip. Locked bars cannot be moved.
-3. **Continuous validation.** Errors and warnings are drawn on the bars and
+4. **Continuous validation.** Errors and warnings are drawn on the bars and
    listed with jump-to links.
-4. **Auto-schedule contacts.** Hatched proposals (violet for uplinks, blue for
+5. **Auto-schedule contacts.** Hatched proposals (violet for uplinks, blue for
    downlinks) that you accept or discard.
-5. **Four-eyes approval.** It re-validates the exact version and freezes the
+6. **Four-eyes approval.** It re-validates the exact version and freezes the
    commands with a checksum.
-6. **Register** with the uplink batches, then **revise** with a diff against
+7. **Register** with the uplink batches, then **revise** with a diff against
    the parent.
 
 ### Constraint checks (`domain/validate.go`)
@@ -292,7 +301,8 @@ frontend/src/
 | `GET /api/v1/clock` | Server (simulation) time and speed |
 | `GET /api/v1/satellites`, `…/{id}/groundtrack`, `GET /api/v1/passes`, `/groundstations` | Monitoring |
 | `POST /api/v1/satellites/{id}/orbit-update` | Inject new elements `{alongTrackShiftSec}` |
-| `GET /api/v1/targets`, `/limits`, `/opportunities?target=` | Orders, spacecraft limits, imaging windows |
+| `GET /api/v1/targets`, `/limits`, `/opportunities?target=` | Order book (each order with the live plans that image it), spacecraft limits, imaging windows |
+| `POST /api/v1/targets` | New customer order `{name, customer, lat, lon, priority 1–3, mode}`. Validated; names unique (409 `duplicate`). |
 | `GET\|POST /api/v1/plans`, `GET /api/v1/plans/{id}` | Plans, with validation, storage, contacts and audit |
 | `POST …/activities`, `PATCH\|DELETE …/activities/{aid}` | Versioned edits |
 | `POST …/proposals/contacts` | Proposed uplinks and downlinks |
@@ -314,7 +324,7 @@ Errors use `{"error":{"code","message"}}`:
 | 401 | `unauthenticated`, `invalid_credentials` |
 | 403 | `four_eyes` |
 | 404 | `not_found` |
-| 409 | `version_conflict`, `invalid_state`, `registration_window_closed`, `schedule_conflict` |
+| 409 | `version_conflict`, `invalid_state`, `registration_window_closed`, `schedule_conflict`, `duplicate` |
 | 422 | `approval_blocked` / `registration_blocked` (with `issues[]`), `registration_rejected` |
 | 503 | `control_system_unavailable` |
 

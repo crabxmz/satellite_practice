@@ -31,6 +31,8 @@ var (
 	ErrRegistrationQueued = errors.New("registration queued")
 	// ErrFaultResolved means the fault is already closed.
 	ErrFaultResolved = errors.New("fault already resolved")
+	// ErrDuplicate: the thing being created already exists.
+	ErrDuplicate = errors.New("already exists")
 )
 
 // PendingRegistration is the outbox entry for a registration in flight:
@@ -136,6 +138,9 @@ type Target struct {
 	Location Geodetic
 	Priority int // 1 = highest
 	Mode     ImagingMode
+	// CreatedBy and CreatedAt are set for orders entered in the console.
+	CreatedBy string
+	CreatedAt time.Time
 }
 
 // PlanStatus is a plan's position in its lifecycle:

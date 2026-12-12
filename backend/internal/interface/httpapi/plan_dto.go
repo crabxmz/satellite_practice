@@ -20,6 +20,18 @@ type targetDTO struct {
 	Lon      float64 `json:"lon"`
 	Priority int     `json:"priority"`
 	Mode     string  `json:"mode"`
+	// Plans that image this order (not superseded), earliest first.
+	Plans     []orderPlanDTO `json:"plans"`
+	CreatedBy string         `json:"createdBy,omitempty"`
+}
+
+type orderPlanDTO struct {
+	PlanID       string    `json:"planId"`
+	Name         string    `json:"name"`
+	Revision     int       `json:"revision"`
+	Status       string    `json:"status"`
+	Acquisitions int       `json:"acquisitions"`
+	First        time.Time `json:"first"`
 }
 
 type limitsDTO struct {
@@ -179,7 +191,7 @@ type approvalBlockedDTO struct {
 // --- mappers -----------------------------------------------------------------
 
 func toTarget(t domain.Target) targetDTO {
-	return targetDTO{ID: t.ID, Name: t.Name, Customer: t.Customer, Lat: t.Location.LatDeg, Lon: t.Location.LonDeg, Priority: t.Priority, Mode: string(t.Mode)}
+	return targetDTO{ID: t.ID, Name: t.Name, Customer: t.Customer, Lat: t.Location.LatDeg, Lon: t.Location.LonDeg, Priority: t.Priority, Mode: string(t.Mode), CreatedBy: t.CreatedBy}
 }
 
 func toLimits(l domain.SpacecraftLimits) limitsDTO {

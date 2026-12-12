@@ -70,6 +70,7 @@ func NewRouter(svc Tracker, planner PlanningService, log *slog.Logger, cfg Confi
 	if planner != nil {
 		p := &planHandlers{handlers: h, svc: planner}
 		api.HandleFunc("GET /api/v1/targets", p.targets)
+		api.HandleFunc("POST /api/v1/targets", p.createOrder)
 		api.HandleFunc("GET /api/v1/limits", p.limits)
 		api.HandleFunc("GET /api/v1/opportunities", p.opportunities)
 		api.HandleFunc("GET /api/v1/plans", p.list)

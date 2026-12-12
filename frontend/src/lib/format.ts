@@ -7,6 +7,14 @@ export function utcTime(d: Date | string, withSeconds = true): string {
   return withSeconds ? `${hm}:${pad(t.getUTCSeconds())}` : hm;
 }
 
+/** "Sat Dec 12" (UTC calendar date) */
+export function utcDate(d: Date | string): string {
+  const t = typeof d === "string" ? new Date(d) : d;
+  const wd = t.toLocaleString("en-US", { weekday: "short", timeZone: "UTC" });
+  const month = t.toLocaleString("en-US", { month: "short", timeZone: "UTC" });
+  return `${wd} ${month} ${t.getUTCDate()}`;
+}
+
 /** "Nov 29 14:05Z" */
 export function utcDateTime(d: Date | string): string {
   const t = typeof d === "string" ? new Date(d) : d;

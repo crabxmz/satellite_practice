@@ -10,7 +10,7 @@ import { AltitudeChart } from "./components/AltitudeChart";
 import { useNow, usePolling } from "./hooks/usePolling";
 import { satelliteColor, type RGB } from "./lib/colors";
 import { splitAntimeridian, type LonLat } from "./lib/geo";
-import { utcDateTime, utcTime } from "./lib/format";
+import { utcDate, utcDateTime, utcTime } from "./lib/format";
 import { PlanWorkspace } from "./planning/PlanWorkspace";
 import { useSession } from "./hooks/useSession";
 import { OperatorControl } from "./components/OperatorControl";
@@ -147,8 +147,8 @@ export default function App() {
               SIM ×{speed}
             </span>
           )}
-          <span className="clock" aria-label="UTC time">
-            {utcTime(now)} <small>UTC</small>
+          <span className="clock" aria-label="UTC date and time" title={now.toISOString()}>
+            <span className="clock-date">{utcDate(now)}</span> {utcTime(now)} <small>UTC</small>
           </span>
         </div>
       </header>
