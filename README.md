@@ -142,6 +142,15 @@ the faults above, such as failed downlinks or a degraded recorder. They are
 caught by checks: validation, the registration re-check, the pre-pass
 go/no-go, and rejection on board.
 
+**In Planning**, where the operator revises, a fault shows up in five places:
+- a banner chip that pans the chart to the fault;
+- a mark on the overview strip, so faults outside the visible time range are not missed;
+- a band on the satellite row, or the station's contacts drawn as faulted;
+- the validation message, which gives the fault window (for example `10:30–11:30Z`), so the operator knows whether moving the activity helps;
+- an Inspector card on the selected activity, with a concrete fix such as "move it after 11:30Z or re-task the order to another satellite".
+
+![revising around a fault](docs/planning-fault-revise.png)
+
 Faults are injected from the Operations view (training) and behave exactly
 like reported ones. Open faults are listed with their runbook and a
 **Resolve** action. The attention list shows the root cause once and does not

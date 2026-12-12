@@ -453,6 +453,7 @@ export function PlanWorkspace({ operator, now, focusPlanId }: Props) {
                 editable={actions.edit.enabled && !busy}
                 onMove={move}
                 onDelete={remove}
+                faults={faultsQ.data}
               />
             </section>
           </div>

@@ -1,4 +1,5 @@
-import type { Activity, Command, Issue, Target } from "../api/planTypes";
+import type { Activity, Command, Fault, Issue, Target } from "../api/planTypes";
+import { faultLabel, faultsAffecting, faultWindow, reviseHint } from "../lib/faults";
 import type { GroundStation } from "../api/types";
 import { formatDuration, utcDateTime, utcTime } from "../lib/format";
 import { shiftActivity } from "./rules";
@@ -15,10 +16,12 @@ interface Props {
   editable: boolean;
   onMove: (a: Activity, start: Date, end: Date) => void;
   onDelete: (a: Activity) => void;
+  /** Known faults; those that hit the selected activity are explained. */
+  faults?: Fault[];
 }
 
 /** Details of the selected activity: its issues, generated commands and edit controls. */
-export function Inspector({ activity: a, satelliteName, targets, stations, issues, commands, allCommands = [], editable: planEditable, onMove, onDelete }: Props) {
+export function Inspector({ activity: a, satelliteName, targets, stations, issues, commands, allCommands = [], editable: planEditable, onMove, onDelete, faults = [] }: Props) {
   if (!a) {
     return (
       <div className="inspector empty-state">
@@ -105,6 +108,27 @@ export function Inspector({ activity: a, satelliteName, targets, stations, issue
           </button>
         </div>
       )}
+
+      {(() => {
+        const hits = faultsAffecting(faults, a);
+        if (hits.length === 0) return null;
+        return (
+          <section className="inspector-faults" aria-label="Faults affecting this activity">
+            <h3>Faults</h3>
+            {hits.map((f) => (
+              <div key={f.id} className={`fault-card ${f.kind}`}>
+                <div>
+                  <strong>{faultLabel(f)}</strong> <span className="mono">{f.id}</span> · {faultWindow(f)}
+                </div>
+                {f.reason && <div className="muted">{f.reason}</div>}
+                <div className="fault-fix">
+                  {a.locked ? "Committed: it can't be changed here. Plan a replacement instead." : `Fix: ${reviseHint(f, a)}`}
+                </div>
+              </div>
+            ))}
+          </section>
+        );
+      })()}
 
       <h3>Issues</h3>
       {mine.length === 0 ? (

@@ -298,3 +298,12 @@ type SpacecraftState struct {
 	AsOf            time.Time
 	Stale           bool
 }
+
+// FaultWindow is a fault's time window for messages: "10:30–11:30Z", or
+// "from 10:30Z, no end time yet" for an open fault.
+func FaultWindow(f Fault) string {
+	if f.End().IsZero() {
+		return "from " + f.From.UTC().Format("15:04Z") + ", no end time yet"
+	}
+	return f.From.UTC().Format("15:04") + "–" + f.End().UTC().Format("15:04Z")
+}

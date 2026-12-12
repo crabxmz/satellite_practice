@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -358,15 +359,17 @@ func (v *validator) checkFaults(acts []Activity) {
 				sev, code = SeverityWarning, "committed_activity_at_risk"
 				format = "committed " + format + "; it cannot be changed, plan a replacement"
 			}
-			msg := fmt.Sprintf(format, args...)
+			// The fault window tells the planner whether moving the activity helps.
+			details := []string{FaultWindow(f)}
 			if f.Reason != "" {
-				msg += " (" + f.Reason + ")"
+				details = append([]string{f.Reason}, details...)
 			}
+			msg := fmt.Sprintf(format, args...) + " (" + strings.Join(details, "; ") + ")"
 			v.add(sev, code, []string{a.ID}, "%s", msg)
 		}
 		if f, ok := hit(FaultSafeMode, ""); ok {
-			report(SeverityError, "satellite_safe_mode", f, "%s on %s falls in a safe-mode period from %s: commanding is rejected and the timeline is flushed",
-				a.Type, satName(a.SatelliteID), f.From.Format("15:04Z"))
+			report(SeverityError, "satellite_safe_mode", f, "%s on %s falls in a safe-mode period: commanding is rejected and the timeline is flushed",
+				a.Type, satName(a.SatelliteID))
 			continue
 		}
 		switch a.Type {

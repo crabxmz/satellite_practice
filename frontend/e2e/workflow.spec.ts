@@ -75,6 +75,9 @@ test("a safe-mode fault is marked in operations and planning", async ({ page }) 
 
   await page.getByRole("button", { name: "Planning" }).click();
   await expect(page.getByRole("note", { name: "Faults affecting this plan" })).toContainText("SAFE MODE");
+  // The planning chart marks it too: overview strip (whole plan) and the row band.
+  await expect(page.locator('[data-testid="overview-fault"][data-kind="safe_mode"]')).toHaveCount(1);
+  await expect(page.locator('[data-testid="fault-band"][data-kind="safe_mode"]').first()).toBeVisible();
 
   // Resolving it clears the marks.
   await page.getByRole("button", { name: "Operations" }).click();

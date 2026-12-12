@@ -3,7 +3,7 @@ import { scaleTime } from "d3-scale";
 import { utcFormat } from "d3-time-format";
 
 import type { Activity, ActivityState, Fault, PlanView, Proposal, Severity, Target } from "../api/planTypes";
-import { FAULT_SCOPE, faultLabel, faultOverlaps } from "../lib/faults";
+import { FAULT_SCOPE, faultLabel, faultOverlaps, faultWindow } from "../lib/faults";
 import type { GroundStation } from "../api/types";
 import { useElementWidth } from "../hooks/usePolling";
 import { rgb, type RGB } from "../lib/colors";
@@ -148,7 +148,7 @@ export function PlanTimeline(props: Props) {
 
   return (
     <div ref={ref} className="plan-timeline">
-      <Overview plan={plan} width={width} view={view} onViewChange={onViewChange} satellites={satellites} now={now} />
+      <Overview plan={plan} width={width} view={view} onViewChange={onViewChange} satellites={satellites} now={now} faults={faults} />
       <svg
         ref={svgRef}
         width={width}
@@ -384,7 +384,9 @@ function Overview({
   onViewChange,
   satellites,
   now,
+  faults,
 }: {
+  faults: Fault[];
   plan: PlanView;
   width: number;
   view: [Date, Date];
@@ -413,6 +415,18 @@ function Overview({
       {plan.activities.map((a) => (
         <rect key={a.id} x={x(new Date(a.start))} y={a.type === "imaging" ? 6 : 13} width={2} height={5} fill={rgb(color.get(a.satelliteId) ?? [200, 200, 200])} />
       ))}
+      {/* faults across the whole plan, so ones outside the view are not missed */}
+      {faults
+        .filter((f) => f.kind !== "ephemeris_error" && faultOverlaps(f, start, end))
+        .map((f) => {
+          const x0 = x(new Date(Math.max(start, Date.parse(f.from))));
+          const x1 = x(new Date(Math.min(end, f.end ? Date.parse(f.end) : end)));
+          return (
+            <rect key={f.id} data-testid="overview-fault" data-kind={f.kind} x={x0} y={19} width={Math.max(3, x1 - x0)} height={4} className={`overview-fault ${f.kind}`}>
+              <title>{`${faultLabel(f)}${f.satelliteId ? "" : f.stationId ? ` · ${f.stationId}` : ""} · ${faultWindow(f)}`}</title>
+            </rect>
+          );
+        })}
       <rect x={x(view[0])} y={2} width={Math.max(3, x(view[1]) - x(view[0]))} height={20} className="overview-window" />
       {now.getTime() >= start && now.getTime() <= end && <line x1={x(now)} x2={x(now)} y1={2} y2={22} className="now-line" />}
       <text x={8} y={16} className="tick">

@@ -3,6 +3,7 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 import { PlanTimeline } from "./PlanTimeline";
+import { Inspector } from "./Inspector";
 import { planActions } from "./rules";
 import { PlanWorkspace } from "./PlanWorkspace";
 import { OperatorControl } from "../components/OperatorControl";
@@ -10,7 +11,7 @@ import type { SessionState } from "../hooks/useSession";
 import { api } from "../api/client";
 import { setToken } from "../lib/session";
 import { satelliteColor } from "../lib/colors";
-import { makePlan } from "../test/planFixtures";
+import { makeActivity, makePlan } from "../test/planFixtures";
 import { STATIONS, makeSatellite } from "../test/fixtures";
 import type { Fault, PlanView } from "../api/planTypes";
 
@@ -49,6 +50,70 @@ describe("fault marks on the plan timeline", () => {
     expect(screen.getByText("SAFE MODE")).toBeInTheDocument();
     const contact = screen.getByTestId("contact-bar");
     expect(contact.dataset.fault).toBe("station_outage");
+  });
+});
+
+describe("faults outside the visible window", () => {
+  it("marks every fault in the plan on the overview strip", () => {
+    const later: Fault = { id: "FLT-3", kind: "payload_fault", satelliteId: 99001, from: "2026-12-10T20:00:00Z", end: "2026-12-10T21:00:00Z", status: "scheduled" };
+    render(
+      <PlanTimeline
+        plan={makePlan()}
+        satellites={[{ id: 99001, name: "SAR-DEMO-1", color: satelliteColor(0) }]}
+        stations={new Map()}
+        targets={new Map()}
+        proposals={[]}
+        severities={new Map()}
+        onSelect={() => {}}
+        editable
+        onMove={() => {}}
+        now={new Date("2026-12-10T09:45:00Z")}
+        view={view}
+        onViewChange={() => {}}
+        faults={[SAFE, later]}
+      />,
+    );
+    // Not in the 09:30–11:30 view, so no band on the row...
+    expect(screen.getAllByTestId("fault-band").map((b) => b.dataset.kind)).not.toContain("payload_fault");
+    // ...but the overview shows it, with its window.
+    const marks = screen.getAllByTestId("overview-fault");
+    expect(marks.map((m) => m.dataset.kind)).toEqual(["safe_mode", "payload_fault"]);
+    expect(marks[1]!.textContent).toBe("PAYLOAD FAULT · 20:00–21:00Z");
+  });
+});
+
+describe("inspector explains faults on the selected activity", () => {
+  const props = {
+    satelliteName: () => "SAR-DEMO-1",
+    targets: new Map(),
+    stations: new Map(),
+    issues: [],
+    commands: [],
+    editable: true,
+    onMove: () => {},
+    onDelete: () => {},
+  };
+
+  it("shows the fault window and how to fix it in a revision", () => {
+    const payload: Fault = { id: "FLT-5", kind: "payload_fault", satelliteId: 99001, from: "2026-12-10T09:50:00Z", end: "2026-12-10T10:40:00Z", reason: "SAR TX overcurrent", status: "active" };
+    render(<Inspector {...props} activity={makeActivity()} faults={[payload, OUTAGE]} />);
+    const box = screen.getByRole("region", { name: "Faults affecting this activity" });
+    expect(box).toHaveTextContent("PAYLOAD FAULT");
+    expect(box).toHaveTextContent("09:50–10:40Z");
+    expect(box).toHaveTextContent("SAR TX overcurrent");
+    expect(box).toHaveTextContent("move it after 10:40Z or re-task the order to another satellite");
+    // The svb outage does not touch an acquisition.
+    expect(box).not.toHaveTextContent("STATION OUTAGE");
+  });
+
+  it("points contacts at a faulty station to another station", () => {
+    render(<Inspector {...props} activity={makeActivity({ id: "A-2", type: "downlink", stationId: "svb", start: "2026-12-10T10:20:00Z", end: "2026-12-10T10:26:00Z" })} faults={[OUTAGE]} />);
+    expect(screen.getByRole("region", { name: "Faults affecting this activity" })).toHaveTextContent("Auto-schedule contacts to use another station");
+  });
+
+  it("says nothing when no fault touches the activity", () => {
+    render(<Inspector {...props} activity={makeActivity()} faults={[OUTAGE]} />);
+    expect(screen.queryByRole("region", { name: "Faults affecting this activity" })).not.toBeInTheDocument();
   });
 });
 
